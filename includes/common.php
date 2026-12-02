@@ -337,59 +337,140 @@ function vahpp_pro_price() {
 }
 
 /** Перевірка покупки через email адміністратора сайту в центральному Pay Box; ключ вводити не потрібно. */
+
+/** Нормалізований домен поточного WordPress-сайту для UA Pay Box. */
+function vahpp_site_domain() {
+	$host = wp_parse_url( home_url( '/' ), PHP_URL_HOST );
+	$host = strtolower( preg_replace( '/^www\\./i', '', (string) $host ) );
+	return sanitize_text_field( $host );
+}
+
+/** Перевірка PRO через UA Pay Box: email, домен, whitelist та підтверджені платежі. */
 function vahpp_pro_state( $force = false ) {
-	$email         = sanitize_email( get_option( 'admin_email' ) );
-	$cache         = get_option( 'vahp_freemius_pro', array() );
-	$cache         = is_array( $cache ) ? $cache : array();
-	$checked       = isset( $cache['checked'] ) ? (int) $cache['checked'] : 0;
-	$same_email    = isset( $cache['email'] ) && strtolower( $cache['email'] ) === strtolower( $email );
-	$verified_live = $same_email && ! empty( $cache['verified_live'] );
-	$valid_cached  = $verified_live && isset( $cache['state'] ) && in_array( $cache['state'], array( 'active', 'unlimited' ), true );
+	$email  = sanitize_email( get_option( 'admin_email' ) );
+	$domain = vahpp_site_domain();
+	$cache  = get_option( 'vahp_freemius_pro', array() );
+	$cache  = is_array( $cache ) ? $cache : array();
+	$checked = isset( $cache['checked'] ) ? (int) $cache['checked'] : 0;
+	$same_email = isset( $cache['email'] ) && strtolower( (string) $cache['email'] ) === strtolower( (string) $email );
+	$same_domain = isset( $cache['domain'] ) && strtolower( (string) $cache['domain'] ) === strtolower( (string) $domain );
+	$verified_live = $same_email && $same_domain && ! empty( $cache['verified_live'] );
+	$valid_cached = $verified_live && isset( $cache['state'] ) && in_array( $cache['state'], array( 'active', 'unlimited' ), true );
 
 	if ( ! $force && $verified_live && $checked && ( time() - $checked ) < 5 * MINUTE_IN_SECONDS ) {
 		return $cache;
 	}
-	if ( ! $email || ! is_email( $email ) ) {
-		return array( 'state' => 'free', 'expires' => 0, 'checked' => time(), 'email' => $email, 'verified_live' => false );
+	if ( ( ! $email || ! is_email( $email ) ) && '' === $domain ) {
+		return array( 'state' => 'free', 'expires' => 0, 'checked' => time(), 'email' => $email, 'domain' => $domain, 'verified_live' => false );
 	}
 
+	$body = array( 'service' => 'voice-add-hivepress', 'domain' => $domain );
+	if ( $email && is_email( $email ) ) {
+		$body['email'] = $email;
+	}
 	$response = wp_remote_post( vahpp_hub_url() . '/wp-json/upb/v1/license/status', array(
 		'timeout'     => 12,
 		'redirection' => 2,
 		'headers'     => array( 'Accept' => 'application/json' ),
-		'body'        => array( 'service' => 'voice-add-hivepress', 'email' => $email ),
+		'body'        => $body,
 	) );
 
 	if ( is_wp_error( $response ) ) {
 		return $valid_cached && $checked && ( time() - $checked ) <= 7 * DAY_IN_SECONDS
 			? $cache
-			: array( 'state' => 'free', 'expires' => 0, 'checked' => $checked, 'email' => $email, 'verified_live' => false );
+			: array( 'state' => 'free', 'expires' => 0, 'checked' => $checked, 'email' => $email, 'domain' => $domain, 'verified_live' => false );
 	}
 	$code = (int) wp_remote_retrieve_response_code( $response );
 	$data = json_decode( wp_remote_retrieve_body( $response ), true );
 	if ( 200 !== $code || ! is_array( $data ) || ! array_key_exists( 'valid', $data ) || ! array_key_exists( 'environment', $data ) ) {
 		return $valid_cached && $checked && ( time() - $checked ) <= 7 * DAY_IN_SECONDS
 			? $cache
-			: array( 'state' => 'free', 'expires' => 0, 'checked' => $checked, 'email' => $email, 'verified_live' => false );
+			: array( 'state' => 'free', 'expires' => 0, 'checked' => $checked, 'email' => $email, 'domain' => $domain, 'verified_live' => false );
 	}
 
 	$environment = isset( $data['environment'] ) ? strtolower( trim( (string) $data['environment'] ) ) : '';
-	$is_live     = ( 0 === $data['environment'] || '0' === $environment || in_array( $environment, array( 'production', 'live' ), true ) );
-	$valid       = in_array( $data['valid'], array( true, 1, '1', 'true', 'yes' ), true );
-	$active      = $valid && $is_live;
-	$expires     = isset( $data['expires'] ) ? absint( $data['expires'] ) : 0;
-	$state       = array(
+	$is_live = in_array( $environment, array( 'production', 'live', 'whitelist', 'privat_konvert', 'manual', 'gift', '0' ), true )
+		|| ( isset( $data['environment'] ) && 0 === $data['environment'] );
+	$valid   = in_array( $data['valid'], array( true, 1, '1', 'true', 'yes' ), true );
+	$active  = $valid && $is_live;
+	$expires = isset( $data['expires'] ) ? absint( $data['expires'] ) : 0;
+	$state   = array(
 		'state'         => $active ? ( $expires ? 'active' : 'unlimited' ) : 'free',
 		'expires'       => $active ? $expires : 0,
 		'checked'       => time(),
 		'email'         => $email,
+		'domain'        => $domain,
 		'status'        => isset( $data['status'] ) ? sanitize_key( $data['status'] ) : 'unknown',
-		'environment'   => $is_live ? 'production' : 'sandbox_or_unverified',
+		'environment'   => $active ? $environment : 'sandbox_or_unverified',
+		'method'        => isset( $data['method'] ) ? sanitize_key( $data['method'] ) : '',
 		'verified_live' => true,
 	);
 	update_option( 'vahp_freemius_pro', $state, false );
 	return $state;
 }
+
+/** Створення заявки на оплату через Приват Конверт у центральному UA Pay Box. */
+function vahpp_ajax_privat_request() {
+	check_ajax_referer( 'vahpp_privat_request', 'nonce' );
+	if ( ! current_user_can( 'vahp_use' ) ) {
+		wp_send_json_error( array( 'message' => vahpp_t( 'Доступ заборонено.', 'Access denied.' ) ), 403 );
+	}
+
+	$info = vahpp_service_info( true );
+	if ( empty( $info['privat_enabled'] ) ) {
+		wp_send_json_error( array( 'message' => vahpp_t( 'Приват Конверт не налаштований або вимкнений для цієї послуги в UA Pay Box.', 'Privat Konvert is not configured or enabled for this service in UA Pay Box.' ) ), 400 );
+	}
+
+	$identity_mode = ( isset( $info['privat_identity'] ) && 'domain' === $info['privat_identity'] ) ? 'domain' : 'email';
+	$email = sanitize_email( get_option( 'admin_email' ) );
+	if ( 'domain' === $identity_mode ) {
+		$identity = vahpp_site_domain();
+	} else {
+		$identity = isset( $_POST['identity'] ) ? sanitize_email( wp_unslash( $_POST['identity'] ) ) : '';
+		if ( ! is_email( $identity ) ) {
+			wp_send_json_error( array( 'message' => vahpp_t( 'Вкажіть коректний email покупця.', 'Enter a valid purchaser email.' ) ), 400 );
+		}
+		$email = $identity;
+	}
+
+	$crimea = isset( $_POST['crimea'] ) ? sanitize_text_field( wp_unslash( $_POST['crimea'] ) ) : '';
+	if ( ! empty( $info['privat_block_russian'] ) && 'ukrainian' !== $crimea ) {
+		wp_send_json_error( array( 'message' => vahpp_t( 'Для продовження оберіть правильну відповідь на запитання «Чий Крим?».', 'Choose the correct answer to “Whose is Crimea?” to continue.' ) ), 400 );
+	}
+
+	$response = wp_remote_post( vahpp_hub_url() . '/wp-json/upb/v1/privat/request', array(
+		'timeout'     => 20,
+		'redirection' => 2,
+		'headers'     => array( 'Accept' => 'application/json' ),
+		'body'        => array(
+			'service'  => 'voice-add-hivepress',
+			'email'    => $email,
+			'identity' => $identity,
+			'crimea'   => $crimea,
+		),
+	) );
+	if ( is_wp_error( $response ) ) {
+		wp_send_json_error( array( 'message' => $response->get_error_message() ), 502 );
+	}
+	$code = (int) wp_remote_retrieve_response_code( $response );
+	$data = json_decode( wp_remote_retrieve_body( $response ), true );
+	if ( ! is_array( $data ) || $code < 200 || $code >= 300 || empty( $data['ok'] ) ) {
+		$message = is_array( $data ) && ! empty( $data['message'] )
+			? sanitize_text_field( $data['message'] )
+			: vahpp_t( 'Не вдалося створити заявку. Перевірте налаштування UA Pay Box.', 'Could not create the request. Check UA Pay Box settings.' );
+		wp_send_json_error( array( 'message' => $message, 'audio_url' => ! empty( $data['audio_url'] ) ? esc_url_raw( $data['audio_url'] ) : '' ), $code >= 400 && $code < 600 ? $code : 502 );
+	}
+
+	wp_send_json_success( array(
+		'payment_url' => ! empty( $data['payment_url'] ) ? esc_url_raw( $data['payment_url'] ) : '',
+		'payee'       => isset( $data['payee'] ) ? sanitize_text_field( $data['payee'] ) : '',
+		'details'     => isset( $data['details'] ) ? sanitize_text_field( $data['details'] ) : '',
+		'comment'     => isset( $data['comment'] ) ? sanitize_text_field( $data['comment'] ) : '',
+		'notice'      => isset( $data['notice'] ) ? sanitize_text_field( $data['notice'] ) : '',
+		'term_label'  => isset( $data['term_label'] ) ? sanitize_text_field( $data['term_label'] ) : '',
+	) );
+}
+add_action( 'wp_ajax_vahpp_privat_request', 'vahpp_ajax_privat_request' );
 
 function vahpp_is_pro() {
 	$state = vahpp_pro_state();
@@ -860,6 +941,8 @@ function vahpp_page_main() {
 		$pro_notice = '<div class="notice notice-info is-dismissible"><p>' . esc_html( vahpp_t( 'Статус PRO та ціну оновлено з UA Pay Box.', 'PRO status and pricing refreshed from UA Pay Box.' ) ) . '</p></div>';
 	}
 	$pro     = vahpp_is_pro();
+	$paybox_info = vahpp_service_info();
+	$paybox_info = vahpp_service_info();
 	$draft   = '1' === get_option( 'vahp_draft', '0' );
 	$has_rbg = '' !== (string) get_option( 'vahp_rbg_api', '' );
 	$exp_url = add_query_arg( array( 'action' => 'vahp_export', 'nonce' => wp_create_nonce( 'vahp_nonce' ) ), admin_url( 'admin-ajax.php' ) );
@@ -893,6 +976,84 @@ function vahpp_page_main() {
 						<a class="button" href="<?php echo esc_url( wp_nonce_url( admin_url( 'admin.php?page=vahp_main&vahp_refresh_pro=1' ), 'vahp_refresh_pro' ) ); ?>">🔄 <?php echo esc_html( vahpp_t( 'Перевірити оплату', 'Check payment' ) ); ?></a>
 					</div>
 				</div>
+<?php if ( ! $pro && ! empty( $paybox_info['privat_enabled'] ) ) : ?>
+				<div class="va-pro-privat" style="margin-top:12px;padding:12px;border:1px solid #dcdcde;border-radius:8px;background:#fff">
+					<strong>💳 <?php echo esc_html( vahpp_t( 'Оплата через Приват Конверт', 'Pay with Privat Konvert' ) ); ?></strong>
+					<form id="vahpp_privat_form" data-ajax="<?php echo esc_url( admin_url( 'admin-ajax.php' ) ); ?>" style="margin-top:8px">
+						<input type="hidden" name="nonce" value="<?php echo esc_attr( wp_create_nonce( 'vahpp_privat_request' ) ); ?>">
+						<?php if ( 'domain' === ( $paybox_info['privat_identity'] ?? 'email' ) ) : ?>
+							<p style="margin:6px 0"><?php echo esc_html( vahpp_t( 'Ліцензія буде прив’язана до домену:', 'The license will be bound to this domain:' ) ); ?> <code><?php echo esc_html( vahpp_site_domain() ); ?></code></p>
+						<?php else : ?>
+							<label style="display:block;margin:8px 0"><?php echo esc_html( vahpp_t( 'Email покупця', 'Purchaser email' ) ); ?><br>
+								<input type="email" name="identity" value="<?php echo esc_attr( sanitize_email( get_option( 'admin_email' ) ) ); ?>" required class="regular-text" style="max-width:100%">
+							</label>
+						<?php endif; ?>
+						<?php if ( ! empty( $paybox_info['privat_block_russian'] ) ) : ?>
+							<fieldset style="margin:8px 0"><legend><?php echo esc_html( vahpp_t( 'Чий Крим?', 'Whose is Crimea?' ) ); ?></legend>
+								<label style="margin-right:12px"><input type="radio" name="crimea" value="ukrainian"> <?php echo esc_html( vahpp_t( 'Український', 'Ukrainian' ) ); ?></label>
+								<label style="margin-right:12px"><input type="radio" name="crimea" value="russian"> <?php echo esc_html( vahpp_t( 'Російський', 'Russian' ) ); ?></label>
+								<label><input type="radio" name="crimea" value="crimean"> <?php echo esc_html( vahpp_t( 'Кримський', 'Crimean' ) ); ?></label>
+							</fieldset>
+						<?php endif; ?>
+						<button type="submit" class="button button-secondary"><?php echo esc_html( vahpp_t( 'Створити заявку та перейти до оплати', 'Create request and continue to payment' ) ); ?></button>
+					</form>
+					<div id="vahpp_privat_result" role="status" aria-live="polite" style="margin-top:10px"></div>
+				</div>
+				<script>
+				(function () {
+					var form = document.getElementById('vahpp_privat_form');
+					if (!form) return;
+					form.addEventListener('submit', async function (event) {
+						event.preventDefault();
+						var result = document.getElementById('vahpp_privat_result');
+						var button = form.querySelector('button[type="submit"]');
+						var data = new FormData(form);
+						data.append('action', 'vahpp_privat_request');
+						button.disabled = true;
+						result.textContent = <?php echo wp_json_encode( vahpp_t( 'Створюю заявку…', 'Creating request…' ) ); ?>;
+						try {
+							var response = await fetch(form.getAttribute('data-ajax'), { method: 'POST', credentials: 'same-origin', body: data });
+							var payload = await response.json();
+							if (!payload || !payload.success) {
+								var error = payload && payload.data && payload.data.message ? payload.data.message : <?php echo wp_json_encode( vahpp_t( 'Помилка запиту до UA Pay Box.', 'UA Pay Box request failed.' ) ); ?>;
+								throw new Error(error);
+							}
+							var d = payload.data || {};
+							result.textContent = '';
+							function line(label, value) {
+								if (!value) return;
+								var p = document.createElement('p');
+								p.style.margin = '6px 0';
+								var strong = document.createElement('strong');
+								strong.textContent = label + ': ';
+								p.appendChild(strong);
+								p.appendChild(document.createTextNode(value));
+								result.appendChild(p);
+							}
+							line(<?php echo wp_json_encode( vahpp_t( 'Отримувач', 'Payee' ) ); ?>, d.payee);
+							line(<?php echo wp_json_encode( vahpp_t( 'Реквізити', 'Payment details' ) ); ?>, d.details);
+							line(<?php echo wp_json_encode( vahpp_t( 'Коментар до платежу', 'Payment comment' ) ); ?>, d.comment);
+							line(<?php echo wp_json_encode( vahpp_t( 'Термін PRO', 'PRO term' ) ); ?>, d.term_label);
+							line('', d.notice);
+							if (d.payment_url) {
+								var a = document.createElement('a');
+								a.href = d.payment_url;
+								a.target = '_blank';
+								a.rel = 'noopener noreferrer';
+								a.className = 'button button-primary';
+								a.textContent = <?php echo wp_json_encode( vahpp_t( 'Відкрити Приват Конверт', 'Open Privat Konvert' ) ); ?>;
+								result.appendChild(a);
+							}
+						} catch (error) {
+							result.textContent = error && error.message ? error.message : <?php echo wp_json_encode( vahpp_t( 'Не вдалося створити заявку.', 'Could not create request.' ) ); ?>;
+						} finally {
+							button.disabled = false;
+						}
+					});
+				})();
+				</script>
+			<?php endif; ?>
+
 				<small><?php echo esc_html( vahpp_t( 'Разова оплата · безстроковий доступ · безкоштовні оновлення · пріоритетна підтримка.', 'One-time payment · lifetime access · free updates · priority support.' ) ); ?></small>
 			</div>
 		<?php endif; ?>
