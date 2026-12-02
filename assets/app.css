@@ -42,3 +42,32 @@
 .va-table th { background: #f1f6fd; }
 .va-pre { background: #1d2327; color: #e2e4e7; padding: 10px 12px; border-radius: 8px; overflow: auto; white-space: pre-wrap; }
 @media (max-width: 600px) { .va-row .va-btn { flex: 1 1 100% !important; } }
+.va-pro-card { background: #fff8d9; border: 1px solid #e6c200; border-radius: 10px; padding: 13px 15px; margin: 8px 0 14px; }
+.va-pro-card__top, .va-pro-card__upgrade { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
+.va-pro-card__top { color: #5c4800; }
+.va-pro-card p { margin: 8px 0; }
+.va-pro-card__upgrade { padding: 9px 0; border-top: 1px solid rgba(120,95,0,.2); border-bottom: 1px solid rgba(120,95,0,.2); }
+.va-pro-card__upgrade > div { font-size: 17px; }
+.va-pro-card small { display: block; margin-top: 8px; color: #5d5d5d; line-height: 1.45; }
+@media (max-width: 600px) { .va-pro-card__upgrade .button { width: 100%; text-align: center; } }
+.va-csv-opts { background: #f8fafc; border: 1px solid #dcdcde; border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; }
+.va-csv-modes { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; }
+.va-csv-modes label, .va-csv-missing label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-weight: 500; }
+.va-csv-missing { margin-top: 8px; padding-top: 8px; border-top: 1px dashed #dcdcde; }
+
+.va-csv-batch-lbl { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; }
+.va-csv-map { margin: 12px 0; border: 1px solid #c9dcf5; border-radius: 10px; padding: 12px; background: #f8fbff; }
+.va-csv-map__head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; }
+.va-csv-map__summary { font-weight: 700; color: #0057b7; }
+.va-csv-map__actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.va-csv-map__scroll { max-height: 360px; overflow: auto; border: 1px solid #dcdcde; border-radius: 6px; background: #fff; }
+.va-csv-select { width: 100%; max-width: 320px; }
+.va-map-badge { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.va-map-badge.is-ok { background: #e8f6ec; color: #14692f; }
+.va-map-badge.is-skip { background: #fff4c2; color: #5c4800; }
+.va-prog-wrap { margin: 10px 0; }
+.va-prog-bar-bg { width: 100%; height: 14px; background: #e5e7eb; border-radius: 999px; overflow: hidden; }
+.va-prog-bar { height: 100%; background: #0057b7; transition: width .2s ease; }
+.va-prog-bar--exp { background: #1c9c4a; }
+.va-prog-text { margin-top: 5px; font-size: 13px; font-weight: 600; color: #1d2327; }
+.va-csv-exports { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }

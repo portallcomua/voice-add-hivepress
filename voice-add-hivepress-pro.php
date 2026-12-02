@@ -3,7 +3,8 @@
  * Plugin Name: Voice ADD for HivePress PRO
  * Plugin URI:  https://uaserver.pp.ua/voice-add-hivepress-pro/
  * Description: Голосове додавання оголошень у HivePress з фото, прибиранням фону та атрибутами.
- * Version:     3.3.6
+ * Version:     3.5.0
+ * Update URI:  https://github.com/portallcomua/voice-add-hivepress
  * Author:      UAServer
  * Author URI:  https://uaserver.pp.ua/
  * License:     GPLv2 or later
@@ -18,7 +19,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 define( 'VAHPP_PRO_LOADED', true );
-define( 'VAHPP_VERSION', '3.3.6' );
+define( 'VAHPP_VERSION', '3.5.0' );
 define( 'VAHPP_FILE', __FILE__ );
 define( 'VAHPP_DIR', plugin_dir_path( __FILE__ ) );
 define( 'VAHPP_URL', plugin_dir_url( __FILE__ ) );
@@ -55,7 +56,7 @@ function vahpp_pro_deactivate_others() {
 			|| 0 === strpos( $path, 'voice-add-hivepress-pro/' );
 
 		if ( $is_voice_add ) {
-			deactivate_plugins( $plugin_file );
+			deactivate_plugins( $plugin_file, true );
 			$hit[] = $plugin_file;
 		}
 	}

@@ -33,35 +33,54 @@ function vahpp_norm( $s ) {
 /* ====================================================================== */
 class vahpp_Updater {
 	private $basename, $slug, $repo, $version;
+	private $last_error = '';
 
 	public function __construct( $file, $repo, $version ) {
 		$this->basename = plugin_basename( $file );
 		$this->slug     = dirname( $this->basename );
 		$this->repo     = $repo;
 		$this->version  = $version;
+		add_filter( 'update_plugins_github.com', array( $this, 'update_uri' ), 10, 4 );
 		add_filter( 'pre_set_site_transient_update_plugins', array( $this, 'check' ) );
 		add_filter( 'plugins_api', array( $this, 'info' ), 10, 3 );
 		add_filter( 'upgrader_source_selection', array( $this, 'fix_dir' ), 10, 4 );
+		add_action( 'upgrader_process_complete', array( $this, 'on_upgrade' ), 10, 2 );
+		add_filter( 'plugin_row_meta', array( $this, 'row_meta' ), 10, 2 );
+		add_action( 'admin_init', array( $this, 'maybe_manual_check' ) );
 	}
 
 	private function key() { return 'vahp_gh_' . md5( $this->repo ); }
-
-	public function flush() { delete_transient( $this->key() ); }
+	public function last_error() { return $this->last_error; }
+	public function flush() {
+		delete_transient( $this->key() );
+		$this->last_error = '';
+	}
 
 	public function remote() {
+		$this->last_error = '';
 		$cached = get_transient( $this->key() );
 		if ( false !== $cached ) {
 			return $cached ? $cached : null;
 		}
+		$api_error = '';
 		$resp = wp_remote_get(
 			'https://api.github.com/repos/' . $this->repo . '/releases/latest',
-			array( 'timeout' => 8, 'headers' => array( 'Accept' => 'application/vnd.github+json', 'User-Agent' => 'WordPress/' . $this->slug ) )
+			array(
+				'timeout'     => 15,
+				'redirection' => 3,
+				'headers'     => array(
+					'Accept'     => 'application/vnd.github+json',
+					'User-Agent' => 'Voice-ADD-HivePress-Updater',
+				),
+			)
 		);
-		$out = null;
-		if ( ! is_wp_error( $resp ) && 200 === (int) wp_remote_retrieve_response_code( $resp ) ) {
-			$d = json_decode( wp_remote_retrieve_body( $resp ) );
-			if ( $d && isset( $d->tag_name ) ) {
-				$zip = isset( $d->zipball_url ) ? $d->zipball_url : '';
+		if ( is_wp_error( $resp ) ) {
+			$api_error = $resp->get_error_message();
+		} else {
+			$code = (int) wp_remote_retrieve_response_code( $resp );
+			$d    = 200 === $code ? json_decode( wp_remote_retrieve_body( $resp ) ) : null;
+			if ( $d && ! empty( $d->tag_name ) ) {
+				$zip = ! empty( $d->zipball_url ) ? $d->zipball_url : '';
 				if ( ! empty( $d->assets ) ) {
 					foreach ( $d->assets as $a ) {
 						if ( isset( $a->name, $a->browser_download_url ) && preg_match( '/\.zip$/i', $a->name ) ) {
@@ -72,23 +91,99 @@ class vahpp_Updater {
 						}
 					}
 				}
-				$out = (object) array( 'version' => ltrim( $d->tag_name, 'vV' ), 'zip' => $zip, 'url' => $d->html_url );
+				if ( $zip ) {
+					$out = (object) array(
+						'version' => ltrim( $d->tag_name, 'vV' ),
+						'zip'     => esc_url_raw( $zip ),
+						'url'     => ! empty( $d->html_url ) ? esc_url_raw( $d->html_url ) : '',
+					);
+					set_transient( $this->key(), $out, 10 * MINUTE_IN_SECONDS );
+					return $out;
+				}
+				$api_error = 'GitHub API did not return release ZIP.';
+			} else {
+				$err_json  = json_decode( wp_remote_retrieve_body( $resp ) );
+				$api_error = ( $err_json && ! empty( $err_json->message ) )
+					? 'GitHub API HTTP ' . $code . ': ' . sanitize_text_field( $err_json->message )
+					: 'GitHub API HTTP ' . $code;
 			}
 		}
-		set_transient( $this->key(), $out ? $out : 0, 6 * HOUR_IN_SECONDS );
+
+		// Fallback to GitHub HTML redirect when REST API rate limit is exhausted on shared hosting.
+		$page = wp_remote_get(
+			'https://github.com/' . $this->repo . '/releases/latest',
+			array(
+				'timeout'     => 20,
+				'redirection' => 5,
+				'headers'     => array(
+					'Accept'     => 'text/html',
+					'User-Agent' => 'Mozilla/5.0 (compatible; Voice-ADD-HivePress-Updater/1.0)',
+				),
+			)
+		);
+		if ( is_wp_error( $page ) ) {
+			$this->last_error = trim( $api_error . '; GitHub releases page: ' . $page->get_error_message(), '; ' );
+			return null;
+		}
+		$page_code = (int) wp_remote_retrieve_response_code( $page );
+		$page_body = wp_remote_retrieve_body( $page );
+		if ( 200 !== $page_code || ! is_string( $page_body ) || '' === $page_body ) {
+			$this->last_error = trim( $api_error . '; GitHub releases page HTTP ' . $page_code, '; ' );
+			return null;
+		}
+		$repo_path = preg_quote( $this->repo, '~' );
+		if ( ! preg_match( '~/' . $repo_path . '/releases/tag/([^"?#/<>]+)~i', $page_body, $match ) ) {
+			$this->last_error = trim( $api_error . '; Could not resolve release tag.', '; ' );
+			return null;
+		}
+		$tag     = rawurldecode( html_entity_decode( $match[1], ENT_QUOTES, 'UTF-8' ) );
+		$version = ltrim( $tag, 'vV' );
+		if ( ! preg_match( '/^\d+\.\d+\.\d+$/', $version ) ) {
+			$this->last_error = 'Invalid GitHub tag: ' . sanitize_text_field( $tag );
+			return null;
+		}
+		$out = (object) array(
+			'version' => $version,
+			'zip'     => esc_url_raw( 'https://github.com/' . $this->repo . '/archive/refs/tags/' . rawurlencode( $tag ) . '.zip' ),
+			'url'     => esc_url_raw( 'https://github.com/' . $this->repo . '/releases/tag/' . rawurlencode( $tag ) ),
+		);
+		set_transient( $this->key(), $out, 10 * MINUTE_IN_SECONDS );
 		return $out;
+	}
+
+	public function update_uri( $update, $plugin_data, $plugin_file, $locales ) {
+		if ( $plugin_file !== $this->basename ) {
+			return $update;
+		}
+		$r = $this->remote();
+		if ( ! $r || empty( $r->zip ) || ! version_compare( $this->version, $r->version, '<' ) ) {
+			return false;
+		}
+		return array(
+			'slug'    => $this->slug,
+			'version' => $r->version,
+			'url'     => $r->url,
+			'package' => $r->zip,
+		);
 	}
 
 	public function check( $t ) {
 		if ( ! is_object( $t ) ) {
 			return $t;
 		}
+		if ( ! isset( $t->response ) || ! is_array( $t->response ) ) {
+			$t->response = array();
+		}
+		if ( ! isset( $t->no_update ) || ! is_array( $t->no_update ) ) {
+			$t->no_update = array();
+		}
 		$r = $this->remote();
-		if ( $r && $r->zip && version_compare( $this->version, $r->version, '<' ) ) {
+		if ( $r && ! empty( $r->zip ) && version_compare( $this->version, $r->version, '<' ) ) {
 			$t->response[ $this->basename ] = (object) array(
 				'slug' => $this->slug, 'plugin' => $this->basename, 'new_version' => $r->version,
 				'package' => $r->zip, 'url' => $r->url,
 			);
+			unset( $t->no_update[ $this->basename ] );
 		}
 		return $t;
 	}
@@ -108,8 +203,41 @@ class vahpp_Updater {
 		);
 	}
 
+	public function on_upgrade( $upgrader, $options ) {
+		if ( ! empty( $options['action'] ) && 'update' === $options['action'] && ( ! isset( $options['type'] ) || 'plugin' === $options['type'] ) ) {
+			$this->flush();
+			delete_site_transient( 'update_plugins' );
+		}
+	}
+
+	public function row_meta( $links, $file ) {
+		if ( $file === $this->basename && current_user_can( 'update_plugins' ) ) {
+			$url     = wp_nonce_url( admin_url( 'plugins.php?vahp_check_update=1' ), 'vahp_check_update_row' );
+			$links[] = '<a href="' . esc_url( $url ) . '">' . esc_html( vahpp_t( 'Перевірити оновлення', 'Check for updates' ) ) . '</a>';
+		}
+		return $links;
+	}
+
+	public function maybe_manual_check() {
+		if ( empty( $_GET['vahp_check_update'] ) || ! current_user_can( 'update_plugins' ) ) {
+			return;
+		}
+		if ( ! isset( $_GET['_wpnonce'] ) || ! wp_verify_nonce( sanitize_text_field( wp_unslash( $_GET['_wpnonce'] ) ), 'vahp_check_update_row' ) ) {
+			return;
+		}
+		$this->flush();
+		delete_site_transient( 'update_plugins' );
+		if ( function_exists( 'wp_clean_plugins_cache' ) ) {
+			wp_clean_plugins_cache( true );
+		}
+		wp_update_plugins();
+		wp_safe_redirect( admin_url( 'plugins.php?vahp_checked=1' ) );
+		exit;
+	}
+
 	public function fix_dir( $source, $remote_source, $upgrader, $hook_extra ) {
-		if ( empty( $hook_extra['plugin'] ) || $hook_extra['plugin'] !== $this->basename ) {
+		$is_ours = ! empty( $hook_extra['plugin'] ) && $hook_extra['plugin'] === $this->basename;
+		if ( ! $is_ours && ! file_exists( trailingslashit( $source ) . 'voice-add-hivepress-pro.php' ) ) {
 			return $source;
 		}
 		global $wp_filesystem;
@@ -134,166 +262,149 @@ function vahpp_updater() {
 vahpp_updater();
 
 /* ====================================================================== */
-/* 3. PRO ЧЕРЕЗ FREEMIUS + UA PAY BOX                                      */
+/* 3. PRO ЧЕРЕЗ FREEMIUS (ПУБЛІЧНИЙ REST API UA PAY BOX БЕЗ КЛЮЧІВ)        */
 /* ====================================================================== */
 function vahpp_hub_url() {
 	return untrailingslashit( esc_url_raw( VAHPP_HUB ) );
 }
 
-/** Pay Box працює на цьому ж сайті — використовуємо його PHP API без HTTP. */
-function vahpp_hub_is_local() {
-	$hub_host  = strtolower( preg_replace( '/^www\./', '', (string) wp_parse_url( vahpp_hub_url(), PHP_URL_HOST ) ) );
-	$site_host = strtolower( preg_replace( '/^www\./', '', (string) wp_parse_url( home_url(), PHP_URL_HOST ) ) );
-	// UA Pay Box exposes global UPB_* classes, not the old UAPM\\PayBox namespace.
-	return $hub_host && $hub_host === $site_host
-		&& class_exists( 'UPB_Rest' )
-		&& class_exists( 'UPB_Freemius' );
-}
-
-/** Запит до центрального UA Pay Box. Product ID, Plan ID і секрети залишаються тільки в Pay Box. */
-function vahpp_hub_call( $method, $route, array $params = array() ) {
-	if ( vahpp_hub_is_local() ) {
-		$req = new WP_REST_Request( $method, '/upb/v1/' . $route );
-		foreach ( $params as $key => $value ) {
-			$req->set_param( $key, $value );
-		}
-		$res = rest_do_request( $req );
-		if ( is_wp_error( $res ) ) {
-			return $res;
-		}
-		$data = $res->get_data();
-		$code = $res->get_status();
-	} else {
-		$url = vahpp_hub_url() . '/wp-json/upb/v1/' . $route;
-		$args = array( 'timeout' => 15, 'headers' => array( 'Accept' => 'application/json' ) );
-		$r = 'GET' === strtoupper( $method )
-			? wp_remote_get( add_query_arg( $params, $url ), $args )
-			: wp_remote_post( $url, array_merge( $args, array( 'body' => $params ) ) );
-		if ( is_wp_error( $r ) ) {
-			return $r;
-		}
-		$code = (int) wp_remote_retrieve_response_code( $r );
-		$data = json_decode( wp_remote_retrieve_body( $r ), true );
-	}
-	if ( $code < 200 || $code >= 300 || ! is_array( $data ) ) {
-		$message = is_array( $data ) && ! empty( $data['message'] )
-			? $data['message']
-			: vahpp_t( 'UA Pay Box тимчасово недоступний.', 'UA Pay Box is temporarily unavailable.' );
-		return new WP_Error( 'vahp_paybox', $message );
-	}
-	return $data;
-}
-
-/** Статус Freemius для поточного користувача WordPress. */
-function vahpp_pro_state( $force = false ) {
-	$user_id = get_current_user_id();
-	$free = array( 'state' => 'free', 'expires' => 0, 'checked' => time() );
-	if ( ! $user_id ) {
-		return $free;
-	}
-
-	// UA Pay Box на цьому ж сайті: перевіряємо Freemius за email покупця.
-	// Pay Box зберігає підтверджену підписку саме за email із webhook Freemius.
-	if ( function_exists( 'upb_service_id' ) && class_exists( 'UPB_Freemius' )
-		&& method_exists( 'UPB_Freemius', 'get_email_license' ) ) {
-		$service_id = (int) upb_service_id( 'voice-add-hivepress' );
-		$user       = get_userdata( $user_id );
-		$email      = $user ? sanitize_email( $user->user_email ) : '';
-		if ( $service_id && $email && is_email( $email ) ) {
-			$license = UPB_Freemius::get_email_license( $service_id, $email );
-			$expires = $license && isset( $license->expires ) ? (int) $license->expires : 0;
-			$active  = $license && isset( $license->status ) && 'active' === $license->status
-				&& ( ! $expires || $expires > time() );
-			return array(
-				'state'   => $active ? ( $expires ? 'active' : 'unlimited' ) : 'free',
-				'expires' => $active ? $expires : 0,
-				'checked' => time(),
-			);
+/** Публічний REST-запит до UA Pay Box (без внутрішніх PHP-класів і локального зв'язування). */
+function vahpp_service_info( $force = false ) {
+	$locale = vahpp_en() ? 'en' : 'uk';
+	$key    = 'vahp_service_info_' . $locale;
+	if ( ! $force ) {
+		$cached = get_transient( $key );
+		if ( is_array( $cached ) ) {
+			return $cached;
 		}
 	}
-
-	// Для зовнішнього сайту ліцензія перевіряється за email поточного WP-користувача.
-	$user  = get_userdata( $user_id );
-	$email = $user ? sanitize_email( $user->user_email ) : '';
-	if ( ! $email || ! is_email( $email ) ) {
-		return $free;
-	}
-
-	$cache_key = 'vahp_fs_' . $user_id . '_' . md5( strtolower( $email ) );
-	$cached = get_transient( $cache_key );
-	if ( ! $force && is_array( $cached ) && isset( $cached['checked'], $cached['state'] )
-		&& time() - (int) $cached['checked'] < 5 * MINUTE_IN_SECONDS ) {
-		return $cached;
-	}
-
-	$result = vahpp_hub_call( 'POST', 'license/status', array(
+	$url = add_query_arg( array(
 		'service' => 'voice-add-hivepress',
-		'email'   => $email,
+		'locale'  => $locale,
+		'email'   => sanitize_email( get_option( 'admin_email' ) ),
+	), vahpp_hub_url() . '/wp-json/upb/v1/service' );
+	$res = wp_remote_get( $url, array( 'timeout' => 8, 'redirection' => 2, 'headers' => array( 'Accept' => 'application/json' ) ) );
+	if ( ! is_wp_error( $res ) && 200 === (int) wp_remote_retrieve_response_code( $res ) ) {
+		$data = json_decode( wp_remote_retrieve_body( $res ), true );
+		if ( is_array( $data ) ) {
+			set_transient( $key, $data, 6 * HOUR_IN_SECONDS );
+			return $data;
+		}
+	}
+	set_transient( $key, array(), 30 * MINUTE_IN_SECONDS );
+	return array();
+}
+
+function vahpp_checkout_url() {
+	$info = vahpp_service_info();
+	$base = ! empty( $info['checkout_url'] ) ? $info['checkout_url'] : ( ! empty( $info['url'] ) ? $info['url'] : '' );
+	if ( ! $base ) {
+		return '';
+	}
+	return esc_url_raw( add_query_arg( array(
+		'user_email'    => sanitize_email( get_option( 'admin_email' ) ),
+		'readonly_user' => 'true',
+		'cancel_url'    => admin_url( 'admin.php?page=vahp_main' ),
+	), $base ) );
+}
+
+function vahpp_pro_price() {
+	$info = vahpp_service_info();
+	if ( ! empty( $info['price'] ) && is_string( $info['price'] ) ) {
+		return sanitize_text_field( $info['price'] );
+	}
+	if ( vahpp_en() ) {
+		return '$33';
+	}
+	$rate = get_transient( 'vahp_freemius_usd_nbu_rate' );
+	if ( false === $rate || ! is_numeric( $rate ) || (float) $rate <= 0 ) {
+		$response = wp_remote_get(
+			'https://bank.gov.ua/NBUStatService/v1/statdirectory/exchange?valcode=USD&json',
+			array( 'timeout' => 8, 'redirection' => 2, 'headers' => array( 'Accept' => 'application/json' ) )
+		);
+		if ( ! is_wp_error( $response ) && 200 === (int) wp_remote_retrieve_response_code( $response ) ) {
+			$data = json_decode( wp_remote_retrieve_body( $response ), true );
+			if ( is_array( $data ) && ! empty( $data[0]['rate'] ) && is_numeric( $data[0]['rate'] ) ) {
+				$rate = (float) $data[0]['rate'];
+				set_transient( 'vahp_freemius_usd_nbu_rate', $rate, 12 * HOUR_IN_SECONDS );
+			}
+		}
+	}
+	if ( is_numeric( $rate ) && (float) $rate > 0 ) {
+		return number_format_i18n( (int) round( 33 * (float) $rate ), 0 ) . ' грн';
+	}
+	return '33 USD';
+}
+
+/** Перевірка покупки через email адміністратора сайту в центральному Pay Box; ключ вводити не потрібно. */
+function vahpp_pro_state( $force = false ) {
+	$email         = sanitize_email( get_option( 'admin_email' ) );
+	$cache         = get_option( 'vahp_freemius_pro', array() );
+	$cache         = is_array( $cache ) ? $cache : array();
+	$checked       = isset( $cache['checked'] ) ? (int) $cache['checked'] : 0;
+	$same_email    = isset( $cache['email'] ) && strtolower( $cache['email'] ) === strtolower( $email );
+	$verified_live = $same_email && ! empty( $cache['verified_live'] );
+	$valid_cached  = $verified_live && isset( $cache['state'] ) && in_array( $cache['state'], array( 'active', 'unlimited' ), true );
+
+	if ( ! $force && $verified_live && $checked && ( time() - $checked ) < 5 * MINUTE_IN_SECONDS ) {
+		return $cache;
+	}
+	if ( ! $email || ! is_email( $email ) ) {
+		return array( 'state' => 'free', 'expires' => 0, 'checked' => time(), 'email' => $email, 'verified_live' => false );
+	}
+
+	$response = wp_remote_post( vahpp_hub_url() . '/wp-json/upb/v1/license/status', array(
+		'timeout'     => 12,
+		'redirection' => 2,
+		'headers'     => array( 'Accept' => 'application/json' ),
+		'body'        => array( 'service' => 'voice-add-hivepress', 'email' => $email ),
 	) );
 
-	if ( ! is_wp_error( $result ) ) {
-		$valid   = ! empty( $result['valid'] );
-		$expires = isset( $result['expires'] ) ? absint( $result['expires'] ) : 0;
-		$state   = $valid ? ( $expires ? 'active' : 'unlimited' ) : 'free';
-		$state_data = array( 'state' => $state, 'expires' => $valid ? $expires : 0, 'checked' => time() );
-		set_transient( $cache_key, $state_data, 5 * MINUTE_IN_SECONDS );
-		return $state_data;
+	if ( is_wp_error( $response ) ) {
+		return $valid_cached && $checked && ( time() - $checked ) <= 7 * DAY_IN_SECONDS
+			? $cache
+			: array( 'state' => 'free', 'expires' => 0, 'checked' => $checked, 'email' => $email, 'verified_live' => false );
+	}
+	$code = (int) wp_remote_retrieve_response_code( $response );
+	$data = json_decode( wp_remote_retrieve_body( $response ), true );
+	if ( 200 !== $code || ! is_array( $data ) || ! array_key_exists( 'valid', $data ) || ! array_key_exists( 'environment', $data ) ) {
+		return $valid_cached && $checked && ( time() - $checked ) <= 7 * DAY_IN_SECONDS
+			? $cache
+			: array( 'state' => 'free', 'expires' => 0, 'checked' => $checked, 'email' => $email, 'verified_live' => false );
 	}
 
-	// Короткий збій сервера не вимикає вже підтверджену ліцензію миттєво.
-	if ( is_array( $cached ) && ! empty( $cached['state'] ) && 'free' !== $cached['state']
-		&& isset( $cached['checked'] ) && time() - (int) $cached['checked'] < DAY_IN_SECONDS ) {
-		return $cached;
-	}
-	return $free;
+	$environment = isset( $data['environment'] ) ? strtolower( trim( (string) $data['environment'] ) ) : '';
+	$is_live     = ( 0 === $data['environment'] || '0' === $environment || in_array( $environment, array( 'production', 'live' ), true ) );
+	$valid       = in_array( $data['valid'], array( true, 1, '1', 'true', 'yes' ), true );
+	$active      = $valid && $is_live;
+	$expires     = isset( $data['expires'] ) ? absint( $data['expires'] ) : 0;
+	$state       = array(
+		'state'         => $active ? ( $expires ? 'active' : 'unlimited' ) : 'free',
+		'expires'       => $active ? $expires : 0,
+		'checked'       => time(),
+		'email'         => $email,
+		'status'        => isset( $data['status'] ) ? sanitize_key( $data['status'] ) : 'unknown',
+		'environment'   => $is_live ? 'production' : 'sandbox_or_unverified',
+		'verified_live' => true,
+	);
+	update_option( 'vahp_freemius_pro', $state, false );
+	return $state;
 }
 
 function vahpp_is_pro() {
 	$state = vahpp_pro_state();
-	return in_array( $state['state'], array( 'active', 'expiring', 'unlimited' ), true )
+	return isset( $state['state'] ) && in_array( $state['state'], array( 'active', 'expiring', 'unlimited' ), true )
 		&& ( empty( $state['expires'] ) || (int) $state['expires'] > time() );
 }
 
-/** Кнопка Freemius Checkout, створена налаштованою послугою UA Pay Box. */
 function vahpp_buy_button( $label = '' ) {
-	$label = $label ? $label : vahpp_t( 'Купити PRO', 'Buy PRO' );
-
-	// На сайті, де встановлено Pay Box, використовуємо його штатну кнопку й модальне вікно.
-	if ( function_exists( 'upb_service_id' ) && function_exists( 'upb_buy_button' ) ) {
-		$service_id = (int) upb_service_id( 'voice-add-hivepress' );
-		if ( $service_id ) {
-			return upb_buy_button( $service_id, $label, 'va-buy' );
-		}
-	}
-
-	// На зовнішньому сайті отримуємо checkout URL із центрального Pay Box.
-	$user  = get_userdata( get_current_user_id() );
-	$email = $user ? sanitize_email( $user->user_email ) : '';
-	if ( ! $email || ! is_email( $email ) ) {
-		return '<span class="va-muted">' . esc_html( vahpp_t( 'Для купівлі PRO потрібен коректний email облікового запису.', 'A valid account email is required to buy PRO.' ) ) . '</span>';
-	}
-	$service = vahpp_hub_call( 'GET', 'service', array(
-		'service' => 'voice-add-hivepress',
-		'email'   => $email,
-		'locale'  => get_locale(),
-	) );
-	$url = is_array( $service ) && ! empty( $service['checkout_url'] )
-		? $service['checkout_url']
-		: ( is_array( $service ) && ! empty( $service['url'] ) ? $service['url'] : '' );
+	$label = $label ? $label : vahpp_t( 'Придбати PRO', 'Buy PRO' );
+	$url   = vahpp_checkout_url();
 	if ( ! $url ) {
-		return '<span class="va-muted">' . esc_html( vahpp_t( 'Оплата PRO наразі недоступна. Перевірте налаштування послуги в UA Pay Box.', 'PRO checkout is unavailable. Check the service settings in UA Pay Box.' ) ) . '</span>';
+		return '<span class="button va-buy-disabled">' . esc_html( vahpp_t( 'Оплата тимчасово недоступна', 'Checkout temporarily unavailable' ) ) . '</span>';
 	}
-	return '<a class="button button-primary va-buy" href="' . esc_url( $url ) . '" target="_blank" rel="noopener noreferrer">💰 ' . esc_html( $label ) . '</a>';
+	return '<a class="button button-primary va-buy" href="' . esc_url( $url ) . '" target="_blank" rel="noopener noreferrer">' . esc_html( $label ) . '</a>';
 }
-
-// Якщо Pay Box встановлений локально і послуги ще немає — створюємо запис за slug.
-// Уже налаштований продукт Freemius не змінюємо й не перезаписуємо.
-add_action( 'admin_init', function () {
-	if ( function_exists( 'upb_register_service' ) && function_exists( 'upb_service_id' )
-		&& ! upb_service_id( 'voice-add-hivepress' ) ) {
-		upb_register_service( 'voice-add-hivepress', 'Voice ADD for HivePress PRO' );
-	}
-} );
 
 /* Безкоштовний ліміт — на користувача */
 function vahpp_limit() { return (int) apply_filters( 'vahp_free_limit', VAHPP_FREE_LIMIT ); }
@@ -306,10 +417,16 @@ function vahpp_can_create( $n = 1 ) { return vahpp_is_pro() || vahpp_count() + (
 /* 4. РОЛЬ, ПРАВА, АКТИВАЦІЯ                                               */
 /* ====================================================================== */
 function vahpp_setup() {
-	if ( get_role( 'vahp_manager' ) ) {
-		remove_role( 'vahp_manager' );
+	$role = get_role( 'vahp_manager' );
+	if ( ! $role ) {
+		add_role( 'vahp_manager', 'Менеджер плагіна voice-add-hivepress', vahpp_role_caps() );
+	} else {
+		foreach ( vahpp_role_caps() as $cap => $grant ) {
+			if ( $grant && ! $role->has_cap( $cap ) ) {
+				$role->add_cap( $cap );
+			}
+		}
 	}
-	add_role( 'vahp_manager', 'Менеджер плагіна voice-add-hivepress', vahpp_role_caps() );
 	add_option( 'vahp_draft', '0' );
 	add_option( 'vahp_rbg_api', '' );
 	add_option( 'vahpp_lang', 'auto' );
@@ -568,6 +685,20 @@ function vahpp_page_settings() {
 		update_option( 'vahp_allowed_roles', $roles );
 		$msg = '<div class="notice notice-success is-dismissible"><p>✅ ' . esc_html( vahpp_t( 'Збережено!', 'Saved!' ) ) . '</p></div>';
 	}
+	if ( isset( $_POST['vahp_check_update'] ) && check_admin_referer( 'vahp_cfg' ) ) {
+		vahpp_updater()->flush();
+		delete_site_transient( 'update_plugins' );
+		wp_update_plugins();
+		$r = vahpp_updater()->remote();
+		if ( ! $r ) {
+			$error = vahpp_updater()->last_error();
+			$msg   = '<div class="notice notice-error is-dismissible"><p><strong>' . esc_html( vahpp_t( 'Не вдалося перевірити GitHub:', 'GitHub check failed:' ) ) . '</strong> ' . esc_html( $error ? $error : vahpp_t( 'Невідома помилка.', 'Unknown error.' ) ) . '</p></div>';
+		} elseif ( version_compare( VAHPP_VERSION, $r->version, '<' ) ) {
+			$msg = '<div class="notice notice-info is-dismissible"><p>' . sprintf( esc_html( vahpp_t( 'Знайдено версію %1$s (встановлено %2$s). Перейдіть на сторінку «Плагіни» та натисніть «Оновити».', 'Version %1$s found (installed %2$s). Open Plugins and click Update.' ) ), '<strong>' . esc_html( $r->version ) . '</strong>', '<strong>' . esc_html( VAHPP_VERSION ) . '</strong>' ) . '</p></div>';
+		} else {
+			$msg = '<div class="notice notice-success is-dismissible"><p>' . sprintf( esc_html( vahpp_t( 'Оновлення не потрібне. Встановлено %1$s, останній реліз: %2$s.', 'Up to date. Installed %1$s, latest release: %2$s.' ) ), '<strong>' . esc_html( VAHPP_VERSION ) . '</strong>', '<strong>' . esc_html( $r->version ) . '</strong>' ) . '</p></div>';
+		}
+	}
 
 	$rbg   = get_option( 'vahp_rbg_api', '' );
 	$draft = get_option( 'vahp_draft', '0' );
@@ -617,6 +748,7 @@ function vahpp_page_settings() {
 			</table>
 			<p class="submit">
 				<button type="submit" name="vahp_save" value="1" class="button button-primary"><?php echo esc_html( vahpp_t( 'Зберегти', 'Save' ) ); ?></button>
+				<button type="submit" name="vahp_check_update" value="1" class="button"><?php echo esc_html( vahpp_t( 'Перевірити оновлення (GitHub)', 'Check for updates (GitHub)' ) ); ?></button>
 			</p>
 		</form>
 
@@ -663,28 +795,56 @@ add_action( 'admin_enqueue_scripts', function ( $hook ) {
 		'limit'      => vahpp_t( 'Безкоштовний ліміт вичерпано. Придбайте PRO.', 'Free limit reached. Please buy PRO.' ),
 		'bgWork'     => vahpp_t( 'Прибираю фон', 'Removing background' ),
 		'bgFail'     => vahpp_t( 'Не вдалося прибрати фон — збережено оригінал', 'Background removal failed — original saved' ),
-		'importing'  => vahpp_t( 'Імпортую…', 'Importing…' ),
-		'importDone' => vahpp_t( 'Імпорт завершено', 'Import finished' ),
-		'created_n'  => vahpp_t( 'створено', 'created' ),
-		'failed_n'   => vahpp_t( 'помилок', 'failed' ),
-		'pickCsv'    => vahpp_t( 'Виберіть CSV-файл', 'Choose a CSV file' ),
-		'netErr'     => vahpp_t( 'Помилка зʼєднання', 'Connection error' ),
-		'remove'     => vahpp_t( 'Натисніть, щоб видалити фото', 'Tap to remove photo' ),
-		'printTitle' => vahpp_t( 'Інструкція', 'Instruction' ),
+		'importing'      => vahpp_t( 'Імпортую…', 'Importing…' ),
+		'exporting'      => vahpp_t( 'Експортую…', 'Exporting…' ),
+		'importDone'     => vahpp_t( 'Імпорт завершено', 'Import finished' ),
+		'importStopped'  => vahpp_t( 'Імпорт зупинено користувачем', 'Import stopped by user' ),
+		'exportDone'     => vahpp_t( 'Експорт завершено', 'Export finished' ),
+		'exportStopped'  => vahpp_t( 'Експорт скасовано', 'Export cancelled' ),
+		'created_n'      => vahpp_t( 'створено', 'created' ),
+		'updated_n'      => vahpp_t( 'оновлено', 'updated' ),
+		'skipped_n'      => vahpp_t( 'пропущено', 'skipped' ),
+		'failed_n'       => vahpp_t( 'помилок', 'failed' ),
+		'pickCsv'        => vahpp_t( 'Виберіть CSV-файл', 'Choose a CSV file' ),
+		'noCsvRows'      => vahpp_t( 'У файлі не знайдено рядків для імпорту.', 'No data rows found in the CSV file.' ),
+		'noCsvMapped'    => vahpp_t( 'Співставте хоча б одну колонку перед імпортом.', 'Map at least one column before importing.' ),
+		'skipCol'        => vahpp_t( '— Не імпортувати (пропустити) —', '— Do not import (skip) —' ),
+		'autoMatchOk'    => vahpp_t( 'Співставлено', 'Matched' ),
+		'autoMatchNo'    => vahpp_t( 'Не розпізнано', 'Unmatched' ),
+		'sampleEmpty'    => vahpp_t( 'порожньо у 1-му рядку', 'empty in row 1' ),
+		'fileAnalyzed'   => vahpp_t( 'Проаналізовано файл', 'Analyzed file' ),
+		'rowsCount'      => vahpp_t( 'оголошень', 'listings' ),
+		'colsCount'      => vahpp_t( 'колонок', 'columns' ),
+		'mappedCount'    => vahpp_t( 'співставлено', 'mapped' ),
+		'delimLabel'     => vahpp_t( 'роздільник', 'delimiter' ),
+		'processedLbl'   => vahpp_t( 'Оброблено', 'Processed' ),
+		'exportedLbl'    => vahpp_t( 'Експортовано', 'Exported' ),
+		'warningsLbl'    => vahpp_t( 'Попередження', 'Warnings' ),
+		'errorsLbl'      => vahpp_t( 'Помилки', 'Errors' ),
+		'netErr'         => vahpp_t( 'Помилка зʼєднання', 'Connection error' ),
+		'remove'         => vahpp_t( 'Натисніть, щоб видалити фото', 'Tap to remove photo' ),
+		'printTitle'     => vahpp_t( 'Інструкція', 'Instruction' ),
 	);
 	wp_localize_script(
 		'vahp-app',
 		'VA_CFG',
 		array(
-			'ajax'    => admin_url( 'admin-ajax.php' ),
-			'nonce'   => wp_create_nonce( 'vahp_nonce' ),
-			'actions' => array( 'save' => 'vahp_save', 'bg' => 'vahp_remove_bg', 'import' => 'vahp_import' ),
-			'attrNames' => array_map( function ( $a ) { return $a['label']; }, vahpp_attr_defs() ),
-			'lang'    => vahpp_en() ? 'en-US' : 'uk-UA',
-			'hasRbg'  => '' !== (string) get_option( 'vahp_rbg_api', '' ),
-			'fields'  => $fields,
-			'tpl'     => vahpp_template(),
-			'S'       => $S,
+			'ajax'       => admin_url( 'admin-ajax.php' ),
+			'nonce'      => wp_create_nonce( 'vahp_nonce' ),
+			'actions'    => array(
+				'save'         => 'vahp_save',
+				'bg'           => 'vahp_remove_bg',
+				'import'       => 'vahp_import',
+				'import_batch' => 'vahp_import_batch',
+				'export_batch' => 'vahp_export_batch',
+			),
+			'attrNames'  => array_map( function ( $a ) { return $a['label']; }, vahpp_attr_defs() ),
+			'csvTargets' => function_exists( 'vahpp_csv_target_defs' ) ? vahpp_csv_target_defs() : array(),
+			'lang'       => vahpp_en() ? 'en-US' : 'uk-UA',
+			'hasRbg'     => '' !== (string) get_option( 'vahp_rbg_api', '' ),
+			'fields'     => $fields,
+			'tpl'        => vahpp_template(),
+			'S'          => $S,
 		)
 	);
 } );
@@ -692,6 +852,12 @@ add_action( 'admin_enqueue_scripts', function ( $hook ) {
 function vahpp_page_main() {
 	if ( ! current_user_can( 'vahp_use' ) ) {
 		wp_die( esc_html( vahpp_t( 'Доступ заборонено', 'Access denied' ) ) );
+	}
+	$pro_notice = '';
+	if ( ! empty( $_GET['vahp_refresh_pro'] ) && isset( $_GET['_wpnonce'] ) && wp_verify_nonce( sanitize_text_field( wp_unslash( $_GET['_wpnonce'] ) ), 'vahp_refresh_pro' ) ) {
+		vahpp_service_info( true );
+		vahpp_pro_state( true );
+		$pro_notice = '<div class="notice notice-info is-dismissible"><p>' . esc_html( vahpp_t( 'Статус PRO та ціну оновлено з UA Pay Box.', 'PRO status and pricing refreshed from UA Pay Box.' ) ) . '</p></div>';
 	}
 	$pro     = vahpp_is_pro();
 	$draft   = '1' === get_option( 'vahp_draft', '0' );
@@ -709,17 +875,25 @@ function vahpp_page_main() {
 			</div>
 		</div>
 
+		<?php echo $pro_notice; // phpcs:ignore ?>
 		<?php $pst = vahpp_pro_state(); ?>
 		<?php if ( $pro ) : ?>
-			<div class="va-pro-bar va-pro-ok">✅ PRO — <?php echo esc_html( vahpp_t( 'без обмежень', 'unlimited' ) ); ?><?php echo ! empty( $pst['expires'] ) ? ' · ' . esc_html( vahpp_t( 'до ', 'until ' ) . wp_date( 'd.m.Y', (int) $pst['expires'] ) ) : ''; ?></div>
+			<div class="va-pro-bar va-pro-ok">✅ PRO — <?php echo esc_html( vahpp_t( 'необмежена кількість оголошень', 'unlimited listings' ) ); ?><?php echo ! empty( $pst['expires'] ) ? ' · ' . esc_html( vahpp_t( 'до ', 'until ' ) . wp_date( 'd.m.Y', (int) $pst['expires'] ) ) : ''; ?></div>
 		<?php else : ?>
-			<div class="va-pro-bar<?php echo 'blocked' === $pst['state'] ? ' va-pro-blocked' : ''; ?>">
-				<?php if ( 'blocked' === $pst['state'] ) : ?>
-					⛔ <?php echo esc_html( vahpp_t( 'PRO заблоковано адміністратором — оплата не надійшла.', 'PRO was blocked by the administrator — payment not received.' ) ); ?>
-				<?php endif; ?>
-				📊 <?php echo esc_html( vahpp_t( 'Залишилось безкоштовно:', 'Free left:' ) ); ?>
-				<strong id="va_left"><?php echo (int) vahpp_remaining(); ?></strong>/<?php echo (int) vahpp_limit(); ?>
-				<?php echo vahpp_buy_button(); // phpcs:ignore ?>
+			<div class="va-pro-card">
+				<div class="va-pro-card__top">
+					<strong>FREE — <?php echo esc_html( vahpp_t( 'безкоштовний тариф', 'free plan' ) ); ?></strong>
+					<span>📦 <?php echo esc_html( vahpp_t( 'Залишилося оголошень:', 'Listings remaining:' ) ); ?> <strong id="va_left"><?php echo (int) vahpp_remaining(); ?></strong> / <?php echo (int) vahpp_limit(); ?></span>
+				</div>
+				<p><?php echo esc_html( vahpp_t( 'Безкоштовно можна створити 25 оголошень. Після оплати PRO активується автоматично за email адміністратора без ключів.', 'Create 25 listings for free. After payment PRO activates automatically by administrator email without keys.' ) ); ?></p>
+				<div class="va-pro-card__upgrade">
+					<div><strong>PRO</strong> · <?php echo esc_html( vahpp_pro_price() ); ?></div>
+					<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+						<?php echo vahpp_buy_button( vahpp_t( 'Придбати PRO', 'Buy PRO' ) ); // phpcs:ignore ?>
+						<a class="button" href="<?php echo esc_url( wp_nonce_url( admin_url( 'admin.php?page=vahp_main&vahp_refresh_pro=1' ), 'vahp_refresh_pro' ) ); ?>">🔄 <?php echo esc_html( vahpp_t( 'Перевірити оплату', 'Check payment' ) ); ?></a>
+					</div>
+				</div>
+				<small><?php echo esc_html( vahpp_t( 'Разова оплата · безстроковий доступ · безкоштовні оновлення · пріоритетна підтримка.', 'One-time payment · lifetime access · free updates · priority support.' ) ); ?></small>
 			</div>
 		<?php endif; ?>
 
@@ -753,17 +927,79 @@ function vahpp_page_main() {
 
 		<!-- CSV -->
 		<div class="va-card" id="va_csv">
-			<h2>📥 <?php echo esc_html( vahpp_t( 'Імпорт / експорт CSV', 'CSV import / export' ) ); ?></h2>
-			<p class="va-muted"><?php echo esc_html( vahpp_t( 'Колонки: див. інструкцію нижче. Роздільник «;» або «,» визначається автоматично.', 'Columns: see the instructions below. Delimiter “;” or “,” is detected automatically.' ) ); ?></p>
+			<h2>📥 <?php echo esc_html( vahpp_t( 'Імпорт / експорт CSV (без ліміту на великі обʼєми)', 'CSV import / export (chunked for large volumes)' ) ); ?></h2>
+			<p class="va-muted"><?php echo esc_html( vahpp_t( 'Експортуйте CSV з ID, Артикулом та Користувачем, проаналізуйте та підставте колонки перед імпортом. Пакетна обробка працює без ліміту рядків і таймаутів PHP, показуючи точний прогрес.', 'Export CSV with ID, SKU and User, analyze and map columns before importing. Chunked processing runs without row limits or PHP timeouts and displays live progress.' ) ); ?></p>
+			<div class="va-csv-opts">
+				<div class="va-csv-modes">
+					<strong><?php echo esc_html( vahpp_t( 'Режим імпорту:', 'Import mode:' ) ); ?></strong>
+					<label><input type="radio" name="va_csv_mode" value="create" checked> <?php echo esc_html( vahpp_t( 'Додати як нові', 'Add as new' ) ); ?></label>
+					<label><input type="radio" name="va_csv_mode" value="id"> <?php echo esc_html( vahpp_t( 'Оновити за ID', 'Update by ID' ) ); ?></label>
+					<label><input type="radio" name="va_csv_mode" value="sku"> <?php echo esc_html( vahpp_t( 'Оновити за Артикулом (SKU)', 'Update by SKU' ) ); ?></label>
+					<label class="va-csv-batch-lbl">
+						<span><?php echo esc_html( vahpp_t( 'Пакет:', 'Batch:' ) ); ?></span>
+						<select id="va_csv_batch_size">
+							<option value="auto" selected><?php echo esc_html( vahpp_t( 'Авто (15–30)', 'Auto (15–30)' ) ); ?></option>
+							<option value="10">10</option>
+							<option value="25">25</option>
+							<option value="50">50</option>
+							<option value="100">100</option>
+						</select>
+					</label>
+				</div>
+				<div id="va_csv_missing_wrap" class="va-csv-missing" style="display:none">
+					<label><input type="checkbox" id="va_csv_create_missing" checked> <?php echo esc_html( vahpp_t( 'Якщо запис не знайдено — додати як нове оголошення', 'If listing is not found — add as a new listing' ) ); ?></label>
+				</div>
+			</div>
 			<div class="va-row">
 				<input type="file" id="va_csv_file" accept=".csv,text/csv">
+				<button type="button" id="va_analyze" class="button" style="display:none">🔍 <?php echo esc_html( vahpp_t( 'Аналіз полів', 'Analyze fields' ) ); ?></button>
 				<button type="button" id="va_import" class="va-btn va-blue">📥 <?php echo esc_html( vahpp_t( 'Імпортувати CSV', 'Import CSV' ) ); ?></button>
+				<button type="button" id="va_import_stop" class="button" style="display:none">🛑 <?php echo esc_html( vahpp_t( 'Зупинити', 'Stop' ) ); ?></button>
 			</div>
-			<p>
+
+			<div id="va_csv_map_wrap" class="va-csv-map" style="display:none">
+				<div class="va-csv-map__head">
+					<div id="va_csv_summary" class="va-csv-map__summary"></div>
+					<div class="va-csv-map__actions">
+						<button type="button" id="va_csv_automatch" class="button button-small">✨ <?php echo esc_html( vahpp_t( 'Автопідбір полів', 'Auto-match fields' ) ); ?></button>
+						<button type="button" id="va_csv_skip_unknown" class="button button-small"><?php echo esc_html( vahpp_t( 'Пропустити невідомі', 'Skip unknown' ) ); ?></button>
+					</div>
+				</div>
+				<p class="va-muted" style="margin:6px 0 8px"><?php echo esc_html( vahpp_t( 'Перевірте або змініть відповідність колонок файлу полям плагіна/HivePress (наприклад, «Ціна» → «Атрибут Ціна», «Автор книги» → «Атрибут Автор книги», «Користувач» → привʼязка до WP-користувача):', 'Verify or adjust how CSV columns map to plugin/HivePress fields (e.g., “Price” → “Attribute Price”, “Book author” → “Attribute Book author”, “User” → WP post author binding):' ) ); ?></p>
+				<div class="va-csv-map__scroll">
+					<table class="va-table">
+						<thead>
+							<tr>
+								<th><?php echo esc_html( vahpp_t( 'Колонка у файлі', 'CSV column' ) ); ?></th>
+								<th><?php echo esc_html( vahpp_t( 'Приклад (рядок 1)', 'Sample (row 1)' ) ); ?></th>
+								<th><?php echo esc_html( vahpp_t( 'Поле в базі / плагіні', 'Target field in DB / plugin' ) ); ?></th>
+								<th><?php echo esc_html( vahpp_t( 'Статус', 'Status' ) ); ?></th>
+							</tr>
+						</thead>
+						<tbody id="va_csv_map_body"></tbody>
+					</table>
+				</div>
+			</div>
+
+			<div id="va_csv_prog_wrap" class="va-prog-wrap" style="display:none">
+				<div class="va-prog-bar-bg">
+					<div id="va_csv_prog_bar" class="va-prog-bar" style="width:0%"></div>
+				</div>
+				<div id="va_csv_prog_text" class="va-prog-text"></div>
+			</div>
+
+			<p class="va-csv-exports">
 				<a class="button" href="<?php echo esc_url( $exp_url . '&tpl=1' ); ?>">⬇️ <?php echo esc_html( vahpp_t( 'Шаблон CSV', 'CSV template' ) ); ?></a>
-				<a class="button" href="<?php echo esc_url( $exp_url . '&sep=semi' ); ?>">📤 <?php echo esc_html( vahpp_t( 'Експорт (Excel «;»)', 'Export (Excel “;”)' ) ); ?></a>
-				<a class="button" href="<?php echo esc_url( $exp_url . '&sep=comma' ); ?>">📤 <?php echo esc_html( vahpp_t( 'Експорт («,»)', 'Export (“,”)' ) ); ?></a>
+				<button type="button" id="va_exp_semi" class="button va-exp-btn" data-sep=";">📤 <?php echo esc_html( vahpp_t( 'Експорт (Excel «;»)', 'Export (Excel “;”)' ) ); ?></button>
+				<button type="button" id="va_exp_comma" class="button va-exp-btn" data-sep=",">📤 <?php echo esc_html( vahpp_t( 'Експорт («,»)', 'Export (“,”)' ) ); ?></button>
+				<button type="button" id="va_exp_stop" class="button" style="display:none">🛑 <?php echo esc_html( vahpp_t( 'Скасувати експорт', 'Cancel export' ) ); ?></button>
 			</p>
+			<div id="va_exp_prog_wrap" class="va-prog-wrap" style="display:none">
+				<div class="va-prog-bar-bg">
+					<div id="va_exp_prog_bar" class="va-prog-bar va-prog-bar--exp" style="width:0%"></div>
+				</div>
+				<div id="va_exp_prog_text" class="va-prog-text"></div>
+			</div>
 			<div id="va_csv_msg" class="va-msg"></div>
 		</div>
 
@@ -772,8 +1008,48 @@ function vahpp_page_main() {
 			<h2>📖 <?php echo esc_html( vahpp_t( 'Інструкції', 'Instructions' ) ); ?></h2>
 			<?php vahpp_render_instructions(); ?>
 		</div>
+		<?php vahpp_render_remote_footer(); ?>
 	</div>
 	<?php
+}
+
+/** Зовнішній футер/банер з UA Project Manager через публічний REST API (без внутрішніх класів). */
+function vahpp_render_remote_footer() {
+	$cache_key = 'vahp_remote_footer_cfg';
+	$cfg       = get_transient( $cache_key );
+	if ( ! is_array( $cfg ) ) {
+		$cfg = array( 'all_projects_url' => '', 'project_banner_html' => '', 'ad_html' => '' );
+		$hub = vahpp_hub_url();
+		$r1  = wp_remote_get( $hub . '/wp-json/uapm/v1/project-config/voice-add-hivepress', array( 'timeout' => 5 ) );
+		if ( ! is_wp_error( $r1 ) && 200 === (int) wp_remote_retrieve_response_code( $r1 ) ) {
+			$d1 = json_decode( wp_remote_retrieve_body( $r1 ), true );
+			if ( is_array( $d1 ) ) {
+				$cfg['all_projects_url']    = ! empty( $d1['all_projects_url'] ) ? esc_url_raw( $d1['all_projects_url'] ) : '';
+				$cfg['project_banner_html'] = ! empty( $d1['project_banner_html'] ) ? (string) $d1['project_banner_html'] : '';
+			}
+		}
+		$r2 = wp_remote_get( $hub . '/wp-json/uapm/v1/ad/voice-add-hivepress', array( 'timeout' => 5 ) );
+		if ( ! is_wp_error( $r2 ) && 200 === (int) wp_remote_retrieve_response_code( $r2 ) ) {
+			$d2 = json_decode( wp_remote_retrieve_body( $r2 ), true );
+			if ( is_array( $d2 ) && ! empty( $d2['html'] ) ) {
+				$cfg['ad_html'] = (string) $d2['html'];
+			}
+		}
+		set_transient( $cache_key, $cfg, 30 * MINUTE_IN_SECONDS );
+	}
+	if ( empty( $cfg['all_projects_url'] ) && empty( $cfg['project_banner_html'] ) && empty( $cfg['ad_html'] ) ) {
+		return;
+	}
+	echo '<div class="va-remote-footer" style="margin-top:20px;padding-top:14px;border-top:1px solid #dcdcde;">';
+	if ( ! empty( $cfg['ad_html'] ) ) {
+		echo '<div class="va-remote-ad" style="margin-bottom:12px;">' . wp_kses_post( $cfg['ad_html'] ) . '</div>';
+	} elseif ( ! empty( $cfg['project_banner_html'] ) ) {
+		echo '<div class="va-remote-banner" style="margin-bottom:12px;">' . wp_kses_post( $cfg['project_banner_html'] ) . '</div>';
+	}
+	if ( ! empty( $cfg['all_projects_url'] ) ) {
+		echo '<p><a class="button" href="' . esc_url( $cfg['all_projects_url'] ) . '" target="_blank" rel="noopener noreferrer">' . esc_html( vahpp_t( 'Всі проєкти', 'All projects' ) ) . '</a></p>';
+	}
+	echo '</div>';
 }
 
 /* ====================================================================== */
@@ -797,7 +1073,7 @@ function vahpp_render_instructions() {
 	echo '<li><b>' . esc_html( vahpp_t( 'Атрибути:', 'Attributes:' ) ) . '</b> ' . esc_html( vahpp_t( 'у вікні лише маяк «Атрибут». Кажіть: «Атрибут колір значення червоний значення жовтий Атрибут стан значення новий» — плагін сам створить рядки «Атрибут Колір: червоний, жовтий» та «Атрибут Стан: новий».', 'the window holds only the “Attribute” beacon. Say: “Attribute color value red value yellow Attribute condition value new” — the plugin creates the lines “Attribute Color: red, yellow” and “Attribute Condition: new”.' ) ) . '</li>';
 	echo '<li>' . esc_html( vahpp_t( 'Текст у полі можна виправляти вручну в будь-який момент.', 'You can edit the text by hand at any moment.' ) ) . '</li>';
 	echo '</ol>';
-	echo '<p><strong>' . esc_html( vahpp_t( 'Приклад:', 'Example:' ) ) . '</strong> ' . esc_html( vahpp_t( '«Назва» → «холодильник Samsung» → «Ціна» → «15000» → «Категорія» → «Побутова техніка»', '“Name” → “Samsung refrigerator” → “Price” → “15000” → “Category” → “Appliances”' ) ) . '</p>';
+	echo '<p><strong>' . esc_html( vahpp_t( 'Приклад:', 'Example:' ) ) . '</strong> ' . esc_html( vahpp_t( '«Заголовок» → «холодильник Samsung» → «Категорія» → «Побутова техніка» → «Опис» → «новий у коробці»', '“Title” → “Samsung refrigerator” → “Category” → “Appliances” → “Description” → “brand new in box”' ) ) . '</p>';
 	vahpp_instr_close();
 
 	// 2. Таблиця маяків
@@ -823,7 +1099,7 @@ function vahpp_render_instructions() {
 	$cols = vahpp_csv_columns();
 	echo '<p>' . esc_html( vahpp_t( 'Перший рядок — назви колонок. Підтримуються такі колонки (регістр не важливий):', 'The first row holds column names. Supported columns (case-insensitive):' ) ) . '</p>';
 	echo '<p><code>' . esc_html( implode( ' ; ', array_map( function ( $c ) { return $c[0]; }, $cols ) ) ) . '</code></p>';
-	echo '<p>' . esc_html( vahpp_t( 'Кілька значень (категорії, мітки, значення атрибутів) розділяйте комою. Колонка Images — посилання на фото через кому. Натисніть «Шаблон CSV», щоб завантажити готовий приклад.', 'Separate multiple values (categories, tags, attribute values) with commas. The Images column holds photo URLs separated by commas. Press “CSV template” to download a ready example.' ) ) . '</p>';
+	echo '<p>' . esc_html( vahpp_t( 'Поле «Користувач» привʼязує оголошення до існуючого користувача WordPress (за ID, логіном, email або імʼям), а атрибути на кшталт «Автор книги» чи «Ціна» записуються окремо у свої атрибути HivePress. Перед імпортом відкривається таблиця аналізу колонок для ручної підстановки полів, а імпорт і експорт виконуються пакетами з прогрес-баром без обмеження на велику кількість оголошень.', 'The “User” column binds listings to an existing WordPress user (by ID, login, email, or display name), whereas attributes like “Book author” or “Price” stay mapped to their HivePress attributes. Before importing, a column mapping preview lets you match fields manually, and both import and export run in chunked batches with live progress bars for large catalogs.' ) ) . '</p>';
 	vahpp_instr_close();
 
 	// Фон
@@ -847,13 +1123,13 @@ function vahpp_ajax_guard() {
 }
 
 add_action( 'wp_ajax_vahp_save', function () {
-	check_ajax_referer( 'vahp_nonce', 'nonce' );
 	vahpp_ajax_guard();
 	if ( ! vahpp_can_create( 1 ) ) {
 		wp_send_json_error( vahpp_t( 'Безкоштовний ліміт вичерпано. Придбайте PRO.', 'Free limit reached. Please buy PRO.' ) );
 	}
 	$raw  = sanitize_textarea_field( wp_unslash( isset( $_POST['text'] ) ? $_POST['text'] : '' ) );
-	$imgs = json_decode( sanitize_text_field( wp_unslash( isset( $_POST['images'] ) ? $_POST['images'] : '[]' ) ), true );
+	// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- JSON base64 data URIs verified in vahpp_save_images().
+	$imgs = json_decode( wp_unslash( isset( $_POST['images'] ) ? $_POST['images'] : '[]' ), true );
 	$imgs = is_array( $imgs ) ? $imgs : array();
 
 	$res = vahpp_create_item( vahpp_parse_text( $raw ), $imgs, array() );
@@ -913,13 +1189,156 @@ function vahpp_csv_header_map( array $header ) {
 	return $out;
 }
 
-/** Імпорт із вже прочитаного тексту CSV (використовується AJAX-обробником і тестами). */
-function vahpp_import_csv_text( $content ) {
+/** Пакетний імпорт масиву вже співставлених рядків ([ [ key => val ], ... ]). */
+function vahpp_import_mapped_rows( array $rows_in, $opts = array() ) {
+	$mode           = isset( $opts['mode'] ) && in_array( $opts['mode'], array( 'create', 'id', 'sku' ), true ) ? $opts['mode'] : 'create';
+	$create_missing = isset( $opts['create_missing'] ) ? (bool) $opts['create_missing'] : true;
+	$row_offset     = isset( $opts['row_offset'] ) ? absint( $opts['row_offset'] ) : 0;
+
+	if ( function_exists( 'wp_raise_memory_limit' ) ) {
+		@wp_raise_memory_limit( 'admin' );
+	}
+	@set_time_limit( 0 );
+
+	$created   = 0;
+	$updated   = 0;
+	$skipped   = 0;
+	$failed    = 0;
+	$errors    = array();
+	$warnings  = array();
+	$stopped   = false;
+	$processed = 0;
+
+	$defer_terms = function_exists( 'wp_defer_term_counting' );
+	if ( $defer_terms ) {
+		wp_defer_term_counting( true );
+	}
+
+	try {
+		foreach ( $rows_in as $idx => $raw_row ) {
+			if ( ! is_array( $raw_row ) ) {
+				continue;
+			}
+			$row_num = $row_offset + $idx + 1;
+			$data    = array();
+			$urls    = array();
+
+			foreach ( $raw_row as $k => $val ) {
+				$k = (string) $k;
+				$v = trim( (string) $val );
+				if ( '' === $k || '' === $v ) {
+					continue;
+				}
+				if ( '__images' === $k ) {
+					$parts = array_filter( array_map( 'trim', preg_split( '/[\r\n,]+/u', $v ) ) );
+					$urls  = array_merge( $urls, $parts );
+				} else {
+					$data[ $k ] = $v;
+				}
+			}
+
+			if ( empty( $data ) && empty( $urls ) ) {
+				continue;
+			}
+			$processed++;
+
+			$target_id = 0;
+			if ( 'id' === $mode ) {
+				$cand_id = isset( $data['__id'] ) ? absint( $data['__id'] ) : 0;
+				if ( $cand_id > 0 ) {
+					$p_check = get_post( $cand_id );
+					if ( $p_check && 'hp_listing' === $p_check->post_type && 'trash' !== $p_check->post_status ) {
+						$target_id = $cand_id;
+					}
+				}
+			} elseif ( 'sku' === $mode ) {
+				$sku_val = function_exists( 'vahpp_extract_sku_from_data' ) ? vahpp_extract_sku_from_data( $data ) : '';
+				if ( '' !== $sku_val && function_exists( 'vahpp_find_listing_by_sku' ) ) {
+					$target_id = vahpp_find_listing_by_sku( $sku_val );
+				}
+			}
+
+			if ( $target_id > 0 && function_exists( 'vahpp_update_item' ) ) {
+				$res = vahpp_update_item( $target_id, array( 'data' => $data, 'rep' => array(), 'custom' => array() ), $urls );
+				if ( is_wp_error( $res ) ) {
+					$failed++;
+					if ( count( $errors ) < 20 ) {
+						$errors[] = '#' . $row_num . ': ' . $res->get_error_message();
+					}
+					continue;
+				}
+				$updated++;
+				if ( ! empty( $res['warnings'] ) ) {
+					foreach ( (array) $res['warnings'] as $w ) {
+						if ( count( $warnings ) < 20 ) {
+							$warnings[] = '#' . $row_num . ': ' . $w;
+						}
+					}
+				}
+				continue;
+			}
+
+			if ( 'create' !== $mode && ! $create_missing ) {
+				$skipped++;
+				if ( count( $errors ) < 20 ) {
+					$errors[] = '#' . $row_num . ': ' . ( 'id' === $mode
+						? vahpp_t( 'ID не знайдено — рядок пропущено', 'ID not found — row skipped' )
+						: vahpp_t( 'Артикул не знайдено — рядок пропущено', 'SKU not found — row skipped' ) );
+				}
+				continue;
+			}
+
+			if ( ! vahpp_can_create( 1 ) ) {
+				$stopped = true;
+				break;
+			}
+			$res = vahpp_create_item( array( 'data' => $data, 'rep' => array(), 'custom' => array() ), array(), $urls );
+			if ( is_wp_error( $res ) ) {
+				$failed++;
+				if ( count( $errors ) < 20 ) {
+					$errors[] = '#' . $row_num . ': ' . $res->get_error_message();
+				}
+				continue;
+			}
+			$created++;
+			if ( ! empty( $res['warnings'] ) ) {
+				foreach ( (array) $res['warnings'] as $w ) {
+					if ( count( $warnings ) < 20 ) {
+						$warnings[] = '#' . $row_num . ': ' . $w;
+					}
+				}
+			}
+			if ( ! vahpp_is_pro() ) {
+				vahpp_inc( 1 );
+			}
+		}
+	} finally {
+		if ( $defer_terms ) {
+			wp_defer_term_counting( false );
+		}
+	}
+
+	return array(
+		'processed' => $processed,
+		'created'   => $created,
+		'updated'   => $updated,
+		'skipped'   => $skipped,
+		'failed'    => $failed,
+		'warnings'  => $warnings,
+		'errors'    => $errors,
+		'stopped'   => $stopped,
+		'left'      => vahpp_is_pro() ? -1 : vahpp_remaining(),
+	);
+}
+
+/** Імпорт із вже прочитаного тексту CSV (зворотна сумісність + прямі тести, ліміт збільшено до 100 000 рядків). */
+function vahpp_import_csv_text( $content, $opts = array() ) {
 	$content = preg_replace( '/^\xEF\xBB\xBF/', '', (string) $content );
 	if ( function_exists( 'mb_check_encoding' ) && ! mb_check_encoding( $content, 'UTF-8' ) ) {
 		$content = function_exists( 'mb_convert_encoding' ) ? mb_convert_encoding( $content, 'UTF-8', 'Windows-1251' ) : ( function_exists( 'iconv' ) ? iconv( 'Windows-1251', 'UTF-8//IGNORE', $content ) : $content );
 	}
-	$first = strtok( $content, "\n" );
+	$first = strtok( $content, "
+" );
 	$delim = ( substr_count( (string) $first, ';' ) >= substr_count( (string) $first, ',' ) ) ? ';' : ',';
 
 	$fh = fopen( 'php://temp', 'r+' );
@@ -927,81 +1346,130 @@ function vahpp_import_csv_text( $content ) {
 	rewind( $fh );
 	$header = fgetcsv( $fh, 0, $delim );
 	if ( ! $header ) {
+		fclose( $fh );
 		return new WP_Error( 'empty', vahpp_t( 'Порожній файл', 'Empty file' ) );
 	}
-	$hmap = vahpp_csv_header_map( $header );
+	$hmap = ! empty( $opts['column_map'] ) && is_array( $opts['column_map'] )
+		? $opts['column_map']
+		: vahpp_csv_header_map( $header );
 	if ( ! $hmap ) {
+		fclose( $fh );
 		return new WP_Error( 'cols', vahpp_t( 'Не знайдено відомих колонок. Завантажте шаблон CSV.', 'No known columns found. Download the CSV template.' ) );
 	}
-	@set_time_limit( 300 );
-	$created = 0; $failed = 0; $errors = array(); $stopped = false; $rows = 0;
-	while ( ( $row = fgetcsv( $fh, 0, $delim ) ) !== false && $rows < 500 ) {
+
+	$mapped_rows = array();
+	$max_rows    = 100000;
+	while ( ( $row = fgetcsv( $fh, 0, $delim ) ) !== false && count( $mapped_rows ) < $max_rows ) {
 		if ( 1 === count( $row ) && '' === trim( (string) $row[0] ) ) {
 			continue;
 		}
-		$rows++;
-		if ( ! vahpp_can_create( 1 ) ) {
-			$stopped = true;
-			break;
-		}
-		$data = array(); $urls = array();
+		$item = array();
 		foreach ( $hmap as $i => $key ) {
-			$v = isset( $row[ $i ] ) ? trim( (string) $row[ $i ] ) : '';
-			if ( '' === $v ) {
+			$key = (string) $key;
+			if ( '' === $key ) {
 				continue;
 			}
-			if ( '__images' === $key ) {
-				$urls = array_filter( array_map( 'trim', explode( ',', $v ) ) );
-			} else {
-				$data[ $key ] = $v;
+			$v = isset( $row[ $i ] ) ? trim( (string) $row[ $i ] ) : '';
+			if ( '' !== $v ) {
+				$item[ $key ] = isset( $item[ $key ] ) && '__images' === $key ? ( $item[ $key ] . ',' . $v ) : $v;
 			}
 		}
-		$res = vahpp_create_item( array( 'data' => $data, 'rep' => array(), 'custom' => array() ), array(), $urls );
-		if ( is_wp_error( $res ) ) {
-			$failed++;
-			if ( count( $errors ) < 5 ) {
-				$errors[] = '#' . $rows . ': ' . $res->get_error_message();
-			}
-			continue;
-		}
-		$created++;
-		if ( ! vahpp_is_pro() ) {
-			vahpp_inc( 1 );
-		}
+		$mapped_rows[] = $item;
 	}
 	fclose( $fh );
-	return array( 'created' => $created, 'failed' => $failed, 'errors' => $errors, 'stopped' => $stopped, 'left' => vahpp_is_pro() ? -1 : vahpp_remaining() );
+
+	return vahpp_import_mapped_rows( $mapped_rows, $opts );
 }
 
-add_action( 'wp_ajax_vahp_import', function () {
+add_action( 'wp_ajax_vahp_import_batch', function () {
 	vahpp_ajax_guard();
-	if ( empty( $_FILES['file']['tmp_name'] ) || ! is_uploaded_file( $_FILES['file']['tmp_name'] ) ) {
-		wp_send_json_error( vahpp_t( 'Файл не отримано', 'No file received' ) );
+	// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- JSON payload sanitized field-by-field inside vahpp_import_mapped_rows().
+	$raw_rows = wp_unslash( isset( $_POST['rows'] ) ? $_POST['rows'] : '[]' );
+	$rows     = is_string( $raw_rows ) ? json_decode( $raw_rows, true ) : array();
+	if ( ! is_array( $rows ) ) {
+		wp_send_json_error( vahpp_t( 'Некоректний пакет рядків CSV.', 'Invalid CSV batch payload.' ) );
 	}
-	if ( ! preg_match( '/\.csv$/i', (string) $_FILES['file']['name'] ) || (int) $_FILES['file']['size'] > 5 * MB_IN_BYTES ) {
-		wp_send_json_error( vahpp_t( 'Потрібен файл .csv до 5 МБ', 'A .csv file up to 5 MB is required' ) );
-	}
-	$res = vahpp_import_csv_text( file_get_contents( $_FILES['file']['tmp_name'] ) );
+	$mode           = isset( $_POST['mode'] ) ? sanitize_key( wp_unslash( $_POST['mode'] ) ) : 'create';
+	$create_missing = ! isset( $_POST['create_missing'] ) || '0' !== (string) wp_unslash( $_POST['create_missing'] );
+	$row_offset     = isset( $_POST['row_offset'] ) ? absint( $_POST['row_offset'] ) : 0;
+
+	$res = vahpp_import_mapped_rows( $rows, array(
+		'mode'           => $mode,
+		'create_missing' => $create_missing,
+		'row_offset'     => $row_offset,
+	) );
 	if ( is_wp_error( $res ) ) {
 		wp_send_json_error( $res->get_error_message() );
 	}
 	wp_send_json_success( $res );
 } );
 
+add_action( 'wp_ajax_vahp_import', function () {
+	vahpp_ajax_guard();
+	if ( empty( $_FILES['file']['tmp_name'] ) || ! is_uploaded_file( $_FILES['file']['tmp_name'] ) ) {
+		wp_send_json_error( vahpp_t( 'Файл не отримано', 'No file received' ) );
+	}
+	if ( ! preg_match( '/\.csv$/i', (string) $_FILES['file']['name'] ) || (int) $_FILES['file']['size'] > 128 * MB_IN_BYTES ) {
+		wp_send_json_error( vahpp_t( 'Потрібен файл .csv до 128 МБ', 'A .csv file up to 128 MB is required' ) );
+	}
+	$mode           = isset( $_POST['mode'] ) ? sanitize_key( wp_unslash( $_POST['mode'] ) ) : 'create';
+	$create_missing = ! isset( $_POST['create_missing'] ) || '0' !== (string) wp_unslash( $_POST['create_missing'] );
+	$res            = vahpp_import_csv_text( file_get_contents( $_FILES['file']['tmp_name'] ), array(
+		'mode'           => $mode,
+		'create_missing' => $create_missing,
+	) );
+	if ( is_wp_error( $res ) ) {
+		wp_send_json_error( $res->get_error_message() );
+	}
+	wp_send_json_success( $res );
+} );
+
+add_action( 'wp_ajax_vahp_export_batch', function () {
+	vahpp_ajax_guard();
+	if ( function_exists( 'wp_raise_memory_limit' ) ) {
+		@wp_raise_memory_limit( 'admin' );
+	}
+	@set_time_limit( 0 );
+
+	$offset = isset( $_POST['offset'] ) ? absint( $_POST['offset'] ) : 0;
+	$limit  = isset( $_POST['limit'] ) ? min( 500, max( 10, absint( $_POST['limit'] ) ) ) : 200;
+	$cols   = vahpp_csv_columns();
+	$total  = vahpp_count_export_listings();
+	$rows   = vahpp_csv_export_rows( $cols, $limit, $offset );
+	$cnt    = count( $rows );
+	$next   = $offset + $cnt;
+
+	wp_send_json_success( array(
+		'headers'     => 0 === $offset ? array_map( function ( $c ) { return $c[0]; }, $cols ) : array(),
+		'rows'        => $rows,
+		'total'       => $total,
+		'count'       => $cnt,
+		'next_offset' => $next,
+		'has_more'    => $cnt === $limit && $next < $total,
+	) );
+} );
+
 add_action( 'wp_ajax_vahp_export', function () {
 	if ( ! check_ajax_referer( 'vahp_nonce', 'nonce', false ) || ! current_user_can( 'vahp_use' ) ) {
 		wp_die( 'Forbidden', 403 );
 	}
+	if ( function_exists( 'wp_raise_memory_limit' ) ) {
+		@wp_raise_memory_limit( 'admin' );
+	}
+	@set_time_limit( 0 );
 	$sep  = ( isset( $_GET['sep'] ) && 'comma' === $_GET['sep'] ) ? ',' : ';';
 	$tpl  = ! empty( $_GET['tpl'] );
 	$cols = vahpp_csv_columns();
+	while ( ob_get_level() > 0 ) {
+		@ob_end_clean();
+	}
 	nocache_headers();
 	header( 'Content-Type: text/csv; charset=utf-8' );
 	header( 'Content-Disposition: attachment; filename="voice-add-hivepress-' . ( $tpl ? 'template' : 'export' ) . '-' . gmdate( 'Y-m-d' ) . '.csv"' );
 	$out = fopen( 'php://output', 'w' );
 	fwrite( $out, "\xEF\xBB\xBF" );
 	fputcsv( $out, array_map( function ( $c ) { return $c[0]; }, $cols ), $sep );
-	foreach ( $tpl ? vahpp_csv_example_rows( $cols ) : vahpp_csv_export_rows( $cols ) as $r ) {
+	foreach ( $tpl ? vahpp_csv_example_rows( $cols ) : vahpp_csv_export_rows( $cols, -1, 0 ) as $r ) {
 		fputcsv( $out, $r, $sep );
 	}
 	fclose( $out );

@@ -239,7 +239,7 @@
 	}
 
 	if (!SR) {
-		mic.addEventListener('click', function () { alert(S.noSpeech); });
+		mic.addEventListener('click', function () { say(msg, '⚠️ ' + esc(S.noSpeech), 'is-err'); });
 	} else {
 		rec = new SR();
 		rec.lang = C.lang;
@@ -268,7 +268,7 @@
 		};
 		rec.onerror = function (e) {
 			if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
-				listening = false; micUI(false); alert(S.noSpeech);
+				listening = false; micUI(false); say(msg, '⚠️ ' + esc(S.noSpeech), 'is-err');
 			}
 		};
 		mic.addEventListener('click', function () {
@@ -298,13 +298,17 @@
 	}
 
 	/* ---------- Фото ---------- */
-	var cam = $('va_cam'), gal = $('va_gal'), bgWrap = $('va_bg_wrap');
-
-	if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-		navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } })
-			.then(function (s) { cam.srcObject = s; })
-			.catch(function () { cam.style.display = 'none'; });
-	} else { cam.style.display = 'none'; }
+	var cam = $('va_cam'), gal = $('va_gal'), bgWrap = $('va_bg_wrap'), camStream = null, camStarting = false;
+	cam.style.display = 'none';
+	function stopCamera() {
+		if (camStream) {
+			camStream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} });
+			camStream = null;
+		}
+		cam.srcObject = null;
+		cam.style.display = 'none';
+	}
+	window.addEventListener('beforeunload', stopCamera);
 
 	function shrink(source, w, h, cb) {
 		var max = 1600, k = Math.min(1, max / Math.max(w, h));
@@ -329,8 +333,28 @@
 	}
 
 	$('va_photo').addEventListener('click', function () {
-		if (cam.videoWidth) { shrink(cam, cam.videoWidth, cam.videoHeight, addPhoto); }
-		else { $('va_files').click(); }
+		if (cam.videoWidth && camStream) {
+			shrink(cam, cam.videoWidth, cam.videoHeight, addPhoto);
+			return;
+		}
+		if (camStarting) { return; }
+		if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+			camStarting = true;
+			navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } })
+				.then(function (s) {
+					camStarting = false;
+					camStream = s;
+					cam.srcObject = s;
+					cam.style.display = 'block';
+				})
+				.catch(function () {
+					camStarting = false;
+					cam.style.display = 'none';
+					$('va_files').click();
+				});
+		} else {
+			$('va_files').click();
+		}
 	});
 	$('va_file').addEventListener('click', function () { $('va_files').click(); });
 	$('va_files').addEventListener('change', function () {
@@ -356,7 +380,7 @@
 		return fetch(C.ajax, { method: 'POST', credentials: 'same-origin', body: fd }).then(function (r) { return r.json(); });
 	}
 	function say(el, html, cls) { el.className = 'va-msg ' + (cls || ''); el.innerHTML = html; }
-	function esc(s) { var d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+	function esc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
 
 	/* ---------- Збереження ---------- */
 	var btnSave = $('va_save');
@@ -405,28 +429,524 @@
 		btnSave.disabled = false; btnSave.textContent = saveLabel;
 	});
 
-	/* ---------- CSV ---------- */
-	var imp = $('va_import');
-	if (imp) {
-		imp.addEventListener('click', async function () {
-			var f = $('va_csv_file').files[0], out = $('va_csv_msg');
-			if (!f) { say(out, S.pickCsv, 'is-err'); return; }
-			imp.disabled = true; say(out, '⏳ ' + S.importing);
-			var fd = new FormData();
-			fd.append('action', C.actions.import); fd.append('nonce', C.nonce); fd.append('file', f);
-			try {
-				var r = await post(fd);
-				if (r.success) {
-					var d = r.data, h = '✅ ' + S.importDone + ': ' + d.created + ' ' + S.created_n + ', ' + d.failed + ' ' + S.failed_n;
-					if (d.stopped) { h += '<br>⚠️ ' + S.limit; }
-					(d.errors || []).forEach(function (e) { h += '<br>• ' + esc(e); });
-					say(out, h, d.failed ? 'is-err' : 'is-ok');
-					if (typeof d.left === 'number' && d.left >= 0 && $('va_left')) { $('va_left').textContent = d.left; }
-				} else { say(out, '❌ ' + esc(String(r.data || 'Error')), 'is-err'); }
-			} catch (e) { say(out, '❌ ' + S.netErr, 'is-err'); }
-			imp.disabled = false;
+	/* ---------- CSV: аналіз полів, співставлення, прогрес-бар імпорту та експорту ---------- */
+	var modeRadios = document.querySelectorAll('input[name="va_csv_mode"]');
+	var missingWrap = $('va_csv_missing_wrap');
+	function getCsvMode() {
+		var checked = document.querySelector('input[name="va_csv_mode"]:checked');
+		return checked ? checked.value : 'create';
+	}
+	function syncCsvOpts() {
+		if (missingWrap) {
+			missingWrap.style.display = getCsvMode() === 'create' ? 'none' : 'block';
+		}
+	}
+	Array.prototype.forEach.call(modeRadios, function (el) {
+		el.addEventListener('change', syncCsvOpts);
+	});
+	syncCsvOpts();
+
+	var CSV_STORAGE_KEY = 'vahp_csv_colmap_v1';
+	function loadSavedColMap() {
+		try {
+			var raw = localStorage.getItem(CSV_STORAGE_KEY);
+			return raw ? JSON.parse(raw) : {};
+		} catch (e) { return {}; }
+	}
+	function saveColMapEntry(normHeader, targetKey) {
+		try {
+			var m = loadSavedColMap();
+			if (targetKey) { m[normHeader] = targetKey; }
+			else { delete m[normHeader]; }
+			localStorage.setItem(CSV_STORAGE_KEY, JSON.stringify(m));
+		} catch (e) {}
+	}
+
+	function normHeader(s) {
+		return String(s == null ? '' : s)
+			.replace(/^\uFEFF/, '')
+			.toLowerCase()
+			.replace(/[_\-.]+/g, ' ')
+			.replace(/[^\p{L}\p{N}\s]/gu, ' ')
+			.replace(/\s+/g, ' ')
+			.trim();
+	}
+	function stripAttrPrefix(n) {
+		return n.replace(/^(атрибут|attribute|attr|поле|field)\s+/i, '').trim();
+	}
+
+	function autoMatchHeader(headerText) {
+		var targets = C.csvTargets || [];
+		var n = normHeader(headerText);
+		if (!n) { return ''; }
+		var nStripped = stripAttrPrefix(n);
+		var saved = loadSavedColMap();
+		if (saved[n] && targets.some(function (t) { return t.key === saved[n]; })) {
+			return saved[n];
+		}
+		var i, j, t, al;
+		// 1. Точний збіг із target.key / target.label / target.aliases
+		for (i = 0; i < targets.length; i++) {
+			t = targets[i];
+			if (normHeader(t.key) === n || normHeader(t.label) === n) { return t.key; }
+			al = t.aliases || [];
+			for (j = 0; j < al.length; j++) {
+				if (normHeader(al[j]) === n) { return t.key; }
+			}
+		}
+		// 2. Збіг після зняття префіксу «Атрибут » / «Attribute » (наприклад, файл: «Ціна» → плагін: «Атрибут Ціна»)
+		if (nStripped) {
+			for (i = 0; i < targets.length; i++) {
+				t = targets[i];
+				if (stripAttrPrefix(normHeader(t.label)) === nStripped) { return t.key; }
+				al = t.aliases || [];
+				for (j = 0; j < al.length; j++) {
+					if (stripAttrPrefix(normHeader(al[j])) === nStripped) { return t.key; }
+				}
+			}
+		}
+		return '';
+	}
+
+	function decodeCsvBytes(buf) {
+		try {
+			return new TextDecoder('utf-8', { fatal: true }).decode(buf);
+		} catch (e) {
+			try { return new TextDecoder('windows-1251').decode(buf); }
+			catch (e2) { return new TextDecoder('utf-8').decode(buf); }
+		}
+	}
+
+	function detectDelimiter(text) {
+		var inQ = false, semi = 0, comma = 0;
+		for (var i = 0; i < text.length; i++) {
+			var ch = text[i];
+			if (ch === '"') { inQ = !inQ; }
+			else if (!inQ && (ch === '\n' || ch === '\r')) { break; }
+			else if (!inQ) {
+				if (ch === ';') { semi++; }
+				else if (ch === ',') { comma++; }
+			}
+		}
+		return semi >= comma ? ';' : ',';
+	}
+
+	function parseCsvMatrix(text, delim) {
+		var s = String(text || '').replace(/^\uFEFF/, '');
+		var rows = [], row = [], field = '', inQ = false;
+		for (var i = 0; i < s.length; i++) {
+			var ch = s[i];
+			if (inQ) {
+				if (ch === '"') {
+					if (s[i + 1] === '"') { field += '"'; i++; }
+					else { inQ = false; }
+				} else {
+					field += ch;
+				}
+			} else {
+				if (ch === '"') {
+					inQ = true;
+				} else if (ch === delim) {
+					row.push(field);
+					field = '';
+				} else if (ch === '\r') {
+					if (s[i + 1] === '\n') { i++; }
+					row.push(field);
+					rows.push(row);
+					row = [];
+					field = '';
+				} else if (ch === '\n') {
+					row.push(field);
+					rows.push(row);
+					row = [];
+					field = '';
+				} else {
+					field += ch;
+				}
+			}
+		}
+		if (field.length > 0 || row.length > 0) {
+			row.push(field);
+			rows.push(row);
+		}
+		return rows.filter(function (r) {
+			return r.length > 1 || (r.length === 1 && String(r[0]).trim() !== '');
 		});
 	}
+
+	var csvState = {
+		fileName: '',
+		delim: ';',
+		headers: [],
+		dataRows: [],
+		mapping: []
+	};
+	var importAbort = false;
+	var exportAbort = false;
+
+	var csvFileEl = $('va_csv_file');
+	var analyzeBtn = $('va_analyze');
+	var mapWrap = $('va_csv_map_wrap');
+	var mapBody = $('va_csv_map_body');
+	var mapSummary = $('va_csv_summary');
+	var progWrap = $('va_csv_prog_wrap');
+	var progBar = $('va_csv_prog_bar');
+	var progText = $('va_csv_prog_text');
+	var imp = $('va_import');
+	var impStop = $('va_import_stop');
+
+	function updateMapSummary() {
+		if (!mapSummary) { return; }
+		var mapped = csvState.mapping.filter(function (k) { return !!k; }).length;
+		mapSummary.textContent =
+			'📄 ' + csvState.fileName +
+			' · ' + csvState.dataRows.length.toLocaleString() + ' ' + S.rowsCount +
+			' · ' + csvState.headers.length + ' ' + S.colsCount +
+			' · ' + mapped + ' ' + S.mappedCount +
+			' (' + S.delimLabel + ' «' + csvState.delim + '»)';
+	}
+
+	function renderMappingTable() {
+		if (!mapBody || !mapWrap) { return; }
+		mapBody.innerHTML = '';
+		var targets = C.csvTargets || [];
+		var firstRow = csvState.dataRows[0] || [];
+
+		csvState.headers.forEach(function (h, idx) {
+			var tr = document.createElement('tr');
+			var sample = '';
+			for (var r = 0; r < Math.min(5, csvState.dataRows.length); r++) {
+				var cand = String((csvState.dataRows[r] && csvState.dataRows[r][idx]) || '').trim();
+				if (cand) { sample = cand; break; }
+			}
+			var tdCol = document.createElement('td');
+			tdCol.innerHTML = '<strong>' + esc(h || ('#' + (idx + 1))) + '</strong>';
+
+			var tdSample = document.createElement('td');
+			tdSample.className = 'va-muted';
+			tdSample.textContent = sample ? (sample.length > 60 ? sample.slice(0, 57) + '…' : sample) : '— (' + S.sampleEmpty + ')';
+
+			var tdSel = document.createElement('td');
+			var sel = document.createElement('select');
+			sel.className = 'va-csv-select';
+			var optSkip = document.createElement('option');
+			optSkip.value = '';
+			optSkip.textContent = S.skipCol;
+			sel.appendChild(optSkip);
+
+			targets.forEach(function (t) {
+				var opt = document.createElement('option');
+				opt.value = t.key;
+				opt.textContent = t.label;
+				sel.appendChild(opt);
+			});
+			sel.value = csvState.mapping[idx] || '';
+
+			var tdStatus = document.createElement('td');
+			function paintStatus() {
+				var ok = !!csvState.mapping[idx];
+				tdStatus.innerHTML = ok
+					? '<span class="va-map-badge is-ok">✓ ' + esc(S.autoMatchOk) + '</span>'
+					: '<span class="va-map-badge is-skip">' + esc(S.autoMatchNo) + '</span>';
+			}
+			paintStatus();
+
+			sel.addEventListener('change', function () {
+				csvState.mapping[idx] = sel.value;
+				saveColMapEntry(normHeader(h), sel.value);
+				paintStatus();
+				updateMapSummary();
+			});
+
+			tdSel.appendChild(sel);
+			tr.appendChild(tdCol);
+			tr.appendChild(tdSample);
+			tr.appendChild(tdSel);
+			tr.appendChild(tdStatus);
+			mapBody.appendChild(tr);
+		});
+
+		updateMapSummary();
+		mapWrap.style.display = 'block';
+	}
+
+	async function analyzeSelectedFile() {
+		var out = $('va_csv_msg');
+		var f = csvFileEl && csvFileEl.files ? csvFileEl.files[0] : null;
+		if (!f) {
+			if (mapWrap) { mapWrap.style.display = 'none'; }
+			csvState = { fileName: '', delim: ';', headers: [], dataRows: [], mapping: [] };
+			return false;
+		}
+		var buf = await f.arrayBuffer();
+		var text = decodeCsvBytes(buf);
+		var delim = detectDelimiter(text);
+		var matrix = parseCsvMatrix(text, delim);
+		if (!matrix.length) {
+			say(out, '❌ ' + S.noCsvRows, 'is-err');
+			return false;
+		}
+		csvState.fileName = f.name;
+		csvState.delim = delim;
+		csvState.headers = matrix[0];
+		csvState.dataRows = matrix.slice(1);
+		csvState.mapping = csvState.headers.map(autoMatchHeader);
+		if (analyzeBtn) { analyzeBtn.style.display = 'inline-block'; }
+		renderMappingTable();
+		say(out, '', '');
+		return true;
+	}
+
+	if (csvFileEl) {
+		csvFileEl.addEventListener('change', function () { analyzeSelectedFile(); });
+	}
+	if (analyzeBtn) {
+		analyzeBtn.addEventListener('click', function () { analyzeSelectedFile(); });
+	}
+	if ($('va_csv_automatch')) {
+		$('va_csv_automatch').addEventListener('click', function () {
+			if (!csvState.headers.length) { return; }
+			csvState.mapping = csvState.headers.map(autoMatchHeader);
+			renderMappingTable();
+		});
+	}
+	if ($('va_csv_skip_unknown')) {
+		$('va_csv_skip_unknown').addEventListener('click', function () {
+			if (!csvState.headers.length) { return; }
+			csvState.mapping = csvState.mapping.map(function (m) { return m || ''; });
+			renderMappingTable();
+		});
+	}
+
+	function setImportProgress(done, total, stats) {
+		if (!progWrap || !progBar || !progText) { return; }
+		progWrap.style.display = 'block';
+		var pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+		progBar.style.width = pct + '%';
+		progText.textContent =
+			pct + '% · ' + S.processedLbl + ': ' + done.toLocaleString() + ' / ' + total.toLocaleString() + ' ' + S.rowsCount +
+			' · ' + S.created_n + ': ' + stats.created +
+			' · ' + S.updated_n + ': ' + stats.updated +
+			(stats.skipped ? ' · ' + S.skipped_n + ': ' + stats.skipped : '') +
+			' · ' + S.failed_n + ': ' + stats.failed;
+	}
+
+	if (impStop) {
+		impStop.addEventListener('click', function () {
+			importAbort = true;
+			impStop.disabled = true;
+		});
+	}
+
+	if (imp) {
+		imp.addEventListener('click', async function () {
+			var out = $('va_csv_msg');
+			var f = csvFileEl && csvFileEl.files ? csvFileEl.files[0] : null;
+			if (!f) { say(out, S.pickCsv, 'is-err'); return; }
+			if (!csvState.headers.length || csvState.fileName !== f.name) {
+				var ok = await analyzeSelectedFile();
+				if (!ok) { return; }
+			}
+			if (!csvState.dataRows.length) { say(out, '❌ ' + S.noCsvRows, 'is-err'); return; }
+			var hasMapped = csvState.mapping.some(function (k) { return !!k; });
+			if (!hasMapped) { say(out, '❌ ' + S.noCsvMapped, 'is-err'); return; }
+
+			var mappedRows = csvState.dataRows.map(function (rawRow) {
+				var obj = {};
+				for (var c = 0; c < csvState.mapping.length; c++) {
+					var key = csvState.mapping[c];
+					if (!key) { continue; }
+					var val = rawRow[c] != null ? String(rawRow[c]).trim() : '';
+					if (!val) { continue; }
+					if (key === '__images' && obj[key]) { obj[key] += ',' + val; }
+					else { obj[key] = val; }
+				}
+				return obj;
+			});
+
+			var hasImagesCol = csvState.mapping.indexOf('__images') !== -1;
+			var selBatch = $('va_csv_batch_size') ? $('va_csv_batch_size').value : 'auto';
+			var batchSize = selBatch === 'auto' ? (hasImagesCol ? 12 : 30) : Math.max(5, parseInt(selBatch, 10) || 25);
+			var mode = getCsvMode();
+			var cm = $('va_csv_create_missing');
+			var createMissing = cm && !cm.checked ? '0' : '1';
+
+			importAbort = false;
+			imp.disabled = true;
+			if (impStop) { impStop.style.display = 'inline-block'; impStop.disabled = false; }
+			say(out, '⏳ ' + S.importing);
+
+			var stats = { created: 0, updated: 0, skipped: 0, failed: 0, errors: [], warnings: [], stopped: false, left: -1 };
+			var total = mappedRows.length;
+			var idx = 0;
+			setImportProgress(0, total, stats);
+
+			try {
+				while (idx < total && !importAbort) {
+					var curBatch = batchSize;
+					var sent = false;
+					while (!sent) {
+						var slice = mappedRows.slice(idx, idx + curBatch);
+						var fd = new FormData();
+						fd.append('action', C.actions.import_batch);
+						fd.append('nonce', C.nonce);
+						fd.append('mode', mode);
+						fd.append('create_missing', createMissing);
+						fd.append('row_offset', String(idx));
+						fd.append('rows', JSON.stringify(slice));
+
+						try {
+							var resp = await fetch(C.ajax, { method: 'POST', credentials: 'same-origin', body: fd });
+							if (!resp.ok) {
+								if (curBatch > 5) {
+									curBatch = Math.max(5, Math.floor(curBatch / 2));
+									continue;
+								}
+								throw new Error('HTTP ' + resp.status);
+							}
+							var r = await resp.json();
+							if (!r || !r.success) {
+								throw new Error(r && r.data ? String(r.data) : 'Error');
+							}
+							var d = r.data || {};
+							stats.created += Number(d.created || 0);
+							stats.updated += Number(d.updated || 0);
+							stats.skipped += Number(d.skipped || 0);
+							stats.failed += Number(d.failed || 0);
+							if (Array.isArray(d.errors)) { stats.errors = stats.errors.concat(d.errors).slice(0, 25); }
+							if (Array.isArray(d.warnings)) { stats.warnings = stats.warnings.concat(d.warnings).slice(0, 25); }
+							if (typeof d.left === 'number') { stats.left = d.left; }
+							if (d.stopped) { stats.stopped = true; }
+							idx += slice.length;
+							setImportProgress(idx, total, stats);
+							sent = true;
+							if (stats.stopped) { break; }
+						} catch (batchErr) {
+							if (curBatch > 5) {
+								curBatch = Math.max(5, Math.floor(curBatch / 2));
+								continue;
+							}
+							throw batchErr;
+						}
+					}
+					if (stats.stopped) { break; }
+				}
+
+				var parts = [
+					stats.created + ' ' + S.created_n,
+					stats.updated + ' ' + S.updated_n
+				];
+				if (stats.skipped) { parts.push(stats.skipped + ' ' + S.skipped_n); }
+				parts.push(stats.failed + ' ' + S.failed_n);
+				var h = (importAbort ? '🛑 ' + S.importStopped : '✅ ' + S.importDone) + ': ' + parts.join(', ');
+				if (stats.stopped) { h += '<br>⚠️ ' + S.limit; }
+				if (stats.warnings.length) {
+					h += '<br><strong>' + esc(S.warningsLbl) + ':</strong>';
+					stats.warnings.forEach(function (w) { h += '<br>• ' + esc(w); });
+				}
+				if (stats.errors.length) {
+					h += '<br><strong>' + esc(S.errorsLbl) + ':</strong>';
+					stats.errors.forEach(function (er) { h += '<br>• ' + esc(er); });
+				}
+				say(out, h, stats.failed ? 'is-err' : 'is-ok');
+				if (stats.left >= 0 && $('va_left')) { $('va_left').textContent = stats.left; }
+			} catch (err) {
+				say(out, '❌ ' + esc(err && err.message ? err.message : S.netErr), 'is-err');
+			}
+			imp.disabled = false;
+			if (impStop) { impStop.style.display = 'none'; }
+		});
+	}
+
+	/* ---------- Пакетний експорт з прогрес-баром ---------- */
+	var expProgWrap = $('va_exp_prog_wrap');
+	var expProgBar = $('va_exp_prog_bar');
+	var expProgText = $('va_exp_prog_text');
+	var expStopBtn = $('va_exp_stop');
+
+	function csvEscapeCell(val, delim) {
+		var s = String(val == null ? '' : val);
+		if (s.indexOf('"') !== -1 || s.indexOf(delim) !== -1 || s.indexOf('\n') !== -1 || s.indexOf('\r') !== -1) {
+			return '"' + s.replace(/"/g, '""') + '"';
+		}
+		return s;
+	}
+
+	if (expStopBtn) {
+		expStopBtn.addEventListener('click', function () {
+			exportAbort = true;
+			expStopBtn.disabled = true;
+		});
+	}
+
+	Array.prototype.forEach.call(document.querySelectorAll('.va-exp-btn'), function (btn) {
+		btn.addEventListener('click', async function () {
+			var out = $('va_csv_msg');
+			var sep = btn.getAttribute('data-sep') || ';';
+			exportAbort = false;
+			Array.prototype.forEach.call(document.querySelectorAll('.va-exp-btn'), function (b) { b.disabled = true; });
+			if (expStopBtn) { expStopBtn.style.display = 'inline-block'; expStopBtn.disabled = false; }
+			if (expProgWrap) { expProgWrap.style.display = 'block'; }
+			if (expProgBar) { expProgBar.style.width = '0%'; }
+			if (expProgText) { expProgText.textContent = S.exporting; }
+
+			var allLines = [];
+			var offset = 0;
+			var limit = 200;
+			var total = 0;
+
+			try {
+				while (!exportAbort) {
+					var fd = new FormData();
+					fd.append('action', C.actions.export_batch);
+					fd.append('nonce', C.nonce);
+					fd.append('offset', String(offset));
+					fd.append('limit', String(limit));
+
+					var r = await post(fd);
+					if (!r || !r.success) {
+						throw new Error(r && r.data ? String(r.data) : 'Error');
+					}
+					var d = r.data || {};
+					if (offset === 0 && Array.isArray(d.headers) && d.headers.length) {
+						allLines.push(d.headers.map(function (c) { return csvEscapeCell(c, sep); }).join(sep));
+					}
+					total = Number(d.total || 0);
+					var rows = Array.isArray(d.rows) ? d.rows : [];
+					for (var i = 0; i < rows.length; i++) {
+						allLines.push(rows[i].map(function (c) { return csvEscapeCell(c, sep); }).join(sep));
+					}
+					offset = Number(d.next_offset || (offset + rows.length));
+					var pct = total > 0 ? Math.min(100, Math.round((offset / total) * 100)) : 100;
+					if (expProgBar) { expProgBar.style.width = pct + '%'; }
+					if (expProgText) {
+						expProgText.textContent = pct + '% · ' + S.exportedLbl + ': ' + offset.toLocaleString() + ' / ' + total.toLocaleString() + ' ' + S.rowsCount;
+					}
+					if (!d.has_more || !rows.length) { break; }
+				}
+
+				if (exportAbort) {
+					say(out, '🛑 ' + S.exportStopped, 'is-err');
+				} else {
+					var csvContent = '\uFEFF' + allLines.join('\r\n');
+					var blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+					var url = URL.createObjectURL(blob);
+					var a = document.createElement('a');
+					var today = new Date().toISOString().slice(0, 10);
+					a.href = url;
+					a.download = 'voice-add-hivepress-export-' + today + '.csv';
+					document.body.appendChild(a);
+					a.click();
+					setTimeout(function () { URL.revokeObjectURL(url); a.remove(); }, 1000);
+					say(out, '✅ ' + S.exportDone + ': ' + offset.toLocaleString() + ' ' + S.rowsCount, 'is-ok');
+				}
+			} catch (err) {
+				say(out, '❌ ' + esc(err && err.message ? err.message : S.netErr), 'is-err');
+			}
+			Array.prototype.forEach.call(document.querySelectorAll('.va-exp-btn'), function (b) { b.disabled = false; });
+			if (expStopBtn) { expStopBtn.style.display = 'none'; }
+		});
+	});
 
 	/* ---------- Інструкції та друк ---------- */
 	var go = $('va_go_instr');
