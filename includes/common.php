@@ -942,7 +942,6 @@ function vahpp_page_main() {
 	}
 	$pro     = vahpp_is_pro();
 	$paybox_info = vahpp_service_info();
-	$paybox_info = vahpp_service_info();
 	$draft   = '1' === get_option( 'vahp_draft', '0' );
 	$has_rbg = '' !== (string) get_option( 'vahp_rbg_api', '' );
 	$exp_url = add_query_arg( array( 'action' => 'vahp_export', 'nonce' => wp_create_nonce( 'vahp_nonce' ) ), admin_url( 'admin-ajax.php' ) );
