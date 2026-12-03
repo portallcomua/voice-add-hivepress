@@ -508,10 +508,13 @@ function vahpp_page_main() {
 	$pro_notice = '';
 	$force_foot = false;
 	if ( $has_pro && ! empty( $_GET['vahp_refresh_pro'] ) && isset( $_GET['_wpnonce'] ) && wp_verify_nonce( sanitize_text_field( wp_unslash( $_GET['_wpnonce'] ) ), 'vahp_refresh_pro' ) ) {
-		$force_foot = true;
-		if ( function_exists( 'vahpp_service_info' ) ) { vahpp_service_info( true ); }
-		if ( function_exists( 'vahpp_pro_state' ) ) { vahpp_pro_state( true ); }
-		$pro_notice = '<div class="notice notice-info is-dismissible"><p>' . esc_html( vahpp_t( 'Статус оновлено.', 'Status refreshed.' ) ) . '</p></div>';
+		if ( function_exists( 'vahpp_refresh_pro_action' ) ) {
+			$pro_notice = vahpp_refresh_pro_action();
+		} else {
+			if ( function_exists( 'vahpp_pro_state' ) ) { vahpp_pro_state( true ); }
+			if ( function_exists( 'vahpp_service_info' ) && ! vahpp_is_pro() ) { vahpp_service_info( true ); }
+			$pro_notice = '<div class="notice notice-info is-dismissible"><p>' . esc_html( vahpp_t( 'Статус оновлено.', 'Status refreshed.' ) ) . '</p></div>';
+		}
 	}
 	$pro     = vahpp_is_pro();
 	$draft   = '1' === get_option( 'vahp_draft', '0' );

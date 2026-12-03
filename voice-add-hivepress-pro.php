@@ -3,7 +3,7 @@
  * Plugin Name: Voice ADD for HivePress PRO
  * Plugin URI:  https://uaserver.pp.ua/voice-add-hivepress-pro/
  * Description: Voice listing creation for HivePress with camera photos, attributes and chunked CSV import/export.
- * Version:     3.5.4
+ * Version:     3.5.3
  * Update URI:  https://github.com/portallcomua/voice-add-hivepress
  * Author:      UAServer
  * Author URI:  https://uaserver.pp.ua/
@@ -19,7 +19,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 define( 'VAHPP_PRO_LOADED', true );
-define( 'VAHPP_VERSION', '3.5.4' );
+define( 'VAHPP_VERSION', '3.5.3' );
 define( 'VAHPP_FILE', __FILE__ );
 define( 'VAHPP_DIR', plugin_dir_path( __FILE__ ) );
 define( 'VAHPP_URL', plugin_dir_url( __FILE__ ) );

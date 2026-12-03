@@ -291,35 +291,74 @@ function vahpp_hub_url() {
 	return untrailingslashit( esc_url_raw( VAHPP_HUB ) );
 }
 
+function vahpp_extend_timeout( $seconds = 120 ) {
+	if ( function_exists( 'set_time_limit' ) ) {
+		@set_time_limit( (int) $seconds ); // phpcs:ignore
+	}
+}
+
+function vahpp_sync_error( $set = null ) {
+	static $error = '';
+	if ( null !== $set ) {
+		$error = (string) $set;
+	}
+	return $error;
+}
+
 function vahpp_service_info( $force = false ) {
+	static $req_cache = array();
 	$locale = vahpp_en() ? 'en' : 'uk';
 	$key    = 'vahp_service_info_' . $locale;
+	if ( ! $force && isset( $req_cache[ $locale ] ) && is_array( $req_cache[ $locale ] ) ) {
+		return $req_cache[ $locale ];
+	}
+	$saved_all = get_option( 'vahp_service_info_saved', array() );
+	$saved     = ( is_array( $saved_all ) && ! empty( $saved_all[ $locale ] ) && is_array( $saved_all[ $locale ] ) ) ? $saved_all[ $locale ] : array();
 	if ( ! $force ) {
 		$cached = get_transient( $key );
-		if ( is_array( $cached ) ) {
+		if ( is_array( $cached ) && ! empty( $cached ) ) {
+			$req_cache[ $locale ] = $cached;
 			return $cached;
 		}
+		if ( '__fail' === $cached ) {
+			$req_cache[ $locale ] = $saved;
+			return $saved;
+		}
 	}
+	vahpp_extend_timeout( 120 );
 	$url = add_query_arg( array(
 		'service' => 'voice-add-hivepress',
 		'locale'  => $locale,
 		'email'   => sanitize_email( get_option( 'admin_email' ) ),
 	), vahpp_hub_url() . '/wp-json/upb/v1/service' );
-	$res = wp_remote_get( $url, array( 'timeout' => 8, 'redirection' => 2, 'headers' => array( 'Accept' => 'application/json' ) ) );
-	if ( ! is_wp_error( $res ) && 200 === (int) wp_remote_retrieve_response_code( $res ) ) {
+	$res = wp_remote_get( $url, array( 'timeout' => $force ? 60 : 45, 'redirection' => 2, 'headers' => array( 'Accept' => 'application/json' ) ) );
+	if ( ! is_wp_error( $res ) ) {
+		$code = (int) wp_remote_retrieve_response_code( $res );
 		$data = json_decode( wp_remote_retrieve_body( $res ), true );
-		if ( is_array( $data ) ) {
-			set_transient( $key, $data, 6 * HOUR_IN_SECONDS );
+		if ( 200 === $code && is_array( $data ) && ! empty( $data ) ) {
+			set_transient( $key, $data, 12 * HOUR_IN_SECONDS );
+			if ( ! is_array( $saved_all ) ) {
+				$saved_all = array();
+			}
+			$saved_all[ $locale ] = $data;
+			update_option( 'vahp_service_info_saved', $saved_all, false );
+			$req_cache[ $locale ] = $data;
 			return $data;
 		}
+		if ( '' === vahpp_sync_error() ) {
+			vahpp_sync_error( 'upb/v1/service HTTP ' . $code );
+		}
+	} elseif ( '' === vahpp_sync_error() ) {
+		vahpp_sync_error( 'upb/v1/service: ' . $res->get_error_message() );
 	}
-	set_transient( $key, array(), 30 * MINUTE_IN_SECONDS );
-	return array();
+	set_transient( $key, '__fail', MINUTE_IN_SECONDS );
+	$req_cache[ $locale ] = $saved;
+	return $saved;
 }
 
 function vahpp_checkout_url() {
 	$info = vahpp_service_info();
-	$base = ! empty( $info['checkout_url'] ) ? $info['checkout_url'] : ( ! empty( $info['url'] ) ? $info['url'] : '' );
+	$base = ! empty( $info['checkout_url'] ) ? $info['checkout_url'] : ( ! empty( $info['url'] ) ? $info['url'] : 'https://checkout.freemius.com/product/46419/plan/81812/' );
 	if ( ! $base ) {
 		return '';
 	}
@@ -365,6 +404,14 @@ function vahpp_site_domain() {
 }
 
 function vahpp_pro_state( $force = false ) {
+	static $req_state = null;
+	if ( ! $force && null !== $req_state ) {
+		return $req_state;
+	}
+	if ( $force ) {
+		vahpp_sync_error( '' );
+		delete_transient( 'vahp_pro_fail_cooldown' );
+	}
 	$email         = sanitize_email( get_option( 'admin_email' ) );
 	$domain        = vahpp_site_domain();
 	$cache         = get_option( 'vahp_freemius_pro', array() );
@@ -374,54 +421,61 @@ function vahpp_pro_state( $force = false ) {
 	$same_domain   = isset( $cache['domain'] ) && strtolower( (string) $cache['domain'] ) === strtolower( (string) $domain );
 	$verified_live = $same_email && $same_domain && ! empty( $cache['verified_live'] );
 	$valid_cached  = $verified_live && isset( $cache['state'] ) && in_array( $cache['state'], array( 'active', 'unlimited' ), true );
+	$ttl           = $valid_cached ? HOUR_IN_SECONDS : 15 * MINUTE_IN_SECONDS;
 
-	$cache_ttl = isset( $cache['state'] ) && in_array( $cache['state'], array( 'active', 'expiring', 'unlimited' ), true ) ? 5 * MINUTE_IN_SECONDS : 20;
-	if ( ! $force && $verified_live && $checked && ( time() - $checked ) < $cache_ttl ) {
+	if ( ! $force && $verified_live && $checked && ( time() - $checked ) < $ttl ) {
+		$req_state = $cache;
 		return $cache;
 	}
 	if ( ( ! $email || ! is_email( $email ) ) && '' === $domain ) {
-		return array( 'state' => 'free', 'expires' => 0, 'checked' => time(), 'email' => $email, 'domain' => $domain, 'verified_live' => false );
+		$req_state = array( 'state' => 'free', 'expires' => 0, 'checked' => time(), 'email' => $email, 'domain' => $domain, 'verified_live' => false );
+		return $req_state;
+	}
+	if ( ! $force && get_transient( 'vahp_pro_fail_cooldown' ) ) {
+		$req_state = ( $valid_cached && $checked && ( time() - $checked ) <= 7 * DAY_IN_SECONDS )
+			? $cache
+			: array( 'state' => 'free', 'expires' => 0, 'checked' => $checked, 'email' => $email, 'domain' => $domain, 'verified_live' => false );
+		return $req_state;
 	}
 
+	vahpp_extend_timeout( 120 );
 	$body = array( 'service' => 'voice-add-hivepress', 'domain' => $domain );
 	if ( $email && is_email( $email ) ) {
 		$body['email'] = $email;
 	}
-	// UA Pay Box exposes the public email/domain license check at /status.
-	// /license/status is not a registered route and always caused a 404.
-	$status_url = add_query_arg( $body, vahpp_hub_url() . '/wp-json/upb/v1/status' );
-	$response = wp_remote_get( $status_url, array(
-		'timeout'     => 12,
+	$response = wp_remote_post( vahpp_hub_url() . '/wp-json/upb/v1/license/status', array(
+		'timeout'     => $force ? 60 : 45,
 		'redirection' => 2,
 		'headers'     => array( 'Accept' => 'application/json' ),
+		'body'        => $body,
 	) );
 
 	if ( is_wp_error( $response ) ) {
-		return $valid_cached && $checked && ( time() - $checked ) <= 7 * DAY_IN_SECONDS
+		vahpp_sync_error( 'upb/v1/license/status: ' . $response->get_error_message() );
+		set_transient( 'vahp_pro_fail_cooldown', 1, MINUTE_IN_SECONDS );
+		$req_state = ( $valid_cached && $checked && ( time() - $checked ) <= 7 * DAY_IN_SECONDS )
 			? $cache
-			: array( 'state' => 'free', 'expires' => 0, 'checked' => $checked, 'email' => $email, 'domain' => $domain, 'verified_live' => false, 'error' => sanitize_text_field( $response->get_error_message() ) );
+			: array( 'state' => 'free', 'expires' => 0, 'checked' => $checked, 'email' => $email, 'domain' => $domain, 'verified_live' => false );
+		return $req_state;
 	}
 	$code = (int) wp_remote_retrieve_response_code( $response );
 	$data = json_decode( wp_remote_retrieve_body( $response ), true );
-	if ( 200 !== $code || ! is_array( $data ) || ( ! array_key_exists( 'premium', $data ) && ! array_key_exists( 'state', $data ) ) ) {
-		return $valid_cached && $checked && ( time() - $checked ) <= 7 * DAY_IN_SECONDS
+	if ( 200 !== $code || ! is_array( $data ) || ! array_key_exists( 'valid', $data ) || ! array_key_exists( 'environment', $data ) ) {
+		vahpp_sync_error( 'upb/v1/license/status HTTP ' . $code );
+		set_transient( 'vahp_pro_fail_cooldown', 1, MINUTE_IN_SECONDS );
+		$req_state = ( $valid_cached && $checked && ( time() - $checked ) <= 7 * DAY_IN_SECONDS )
 			? $cache
-			: array( 'state' => 'free', 'expires' => 0, 'checked' => $checked, 'email' => $email, 'domain' => $domain, 'verified_live' => false, 'error' => 'UA Pay Box HTTP ' . $code );
+			: array( 'state' => 'free', 'expires' => 0, 'checked' => $checked, 'email' => $email, 'domain' => $domain, 'verified_live' => false );
+		return $req_state;
 	}
 
-	// /status returns premium/state/expires (not valid/environment/expires).
-	// Keep legacy field support so older Pay Box responses remain compatible.
-	$environment = isset( $data['environment'] ) ? strtolower( trim( (string) $data['environment'] ) ) : 'production';
-	$is_live = in_array( $environment, array( 'production', 'live', 'whitelist', 'privat_konvert', 'manual', 'gift', '0', '' ), true )
+	delete_transient( 'vahp_pro_fail_cooldown' );
+	$environment = isset( $data['environment'] ) ? strtolower( trim( (string) $data['environment'] ) ) : '';
+	$is_live = in_array( $environment, array( 'production', 'live', 'whitelist', 'privat_konvert', 'manual', 'gift', '0' ), true )
 		|| ( isset( $data['environment'] ) && 0 === $data['environment'] );
-	$valid = isset( $data['premium'] )
-		? in_array( $data['premium'], array( true, 1, '1', 'true', 'yes' ), true )
-		: ( isset( $data['valid'] ) && in_array( $data['valid'], array( true, 1, '1', 'true', 'yes' ), true ) );
-	$reported_state = isset( $data['state'] ) ? sanitize_key( $data['state'] ) : '';
-	$valid = $valid || in_array( $reported_state, array( 'active', 'expiring', 'unlimited' ), true );
+	$valid   = in_array( $data['valid'], array( true, 1, '1', 'true', 'yes' ), true );
 	$active  = $valid && $is_live;
-	$expires = isset( $data['expires'] ) ? absint( $data['expires'] ) : ( isset( $data['expires_at'] ) ? strtotime( (string) $data['expires_at'] ) : 0 );
-	$expires = $expires > 0 ? $expires : 0;
+	$expires = isset( $data['expires'] ) ? absint( $data['expires'] ) : 0;
 	$state   = array(
 		'state'         => $active ? ( $expires ? 'active' : 'unlimited' ) : 'free',
 		'expires'       => $active ? $expires : 0,
@@ -434,6 +488,7 @@ function vahpp_pro_state( $force = false ) {
 		'verified_live' => true,
 	);
 	update_option( 'vahp_freemius_pro', $state, false );
+	$req_state = $state;
 	return $state;
 }
 
@@ -444,9 +499,17 @@ function vahpp_ajax_privat_request() {
 		wp_send_json_error( array( 'message' => vahpp_t( 'Доступ заборонено.', 'Access denied.' ) ), 403 );
 	}
 
-	$info = vahpp_service_info( true );
+	vahpp_extend_timeout( 120 );
+	$info = vahpp_service_info( false );
 	if ( empty( $info['privat_enabled'] ) ) {
-		wp_send_json_error( array( 'message' => vahpp_t( 'Приват Конверт не налаштований або вимкнений для цієї послуги в UA Pay Box.', 'Privat Konvert is not configured or enabled for this service in UA Pay Box.' ) ), 400 );
+		$info = vahpp_service_info( true );
+	}
+	if ( empty( $info['privat_enabled'] ) ) {
+		$sync_err = vahpp_sync_error();
+		$msg_err  = $sync_err
+			? vahpp_t( 'Не вдалося отримати налаштування Приват Конверт з uaserver.pp.ua: ', 'Failed to fetch Privat Konvert settings from uaserver.pp.ua: ' ) . $sync_err
+			: vahpp_t( 'Приват Конверт не налаштований або вимкнений для цієї послуги в UA Pay Box.', 'Privat Konvert is not configured or enabled for this service in UA Pay Box.' );
+		wp_send_json_error( array( 'message' => $msg_err ), $sync_err ? 502 : 400 );
 	}
 
 	$identity_mode = ( isset( $info['privat_identity'] ) && 'domain' === $info['privat_identity'] ) ? 'domain' : 'email';
@@ -467,7 +530,7 @@ function vahpp_ajax_privat_request() {
 	}
 
 	$response = wp_remote_post( vahpp_hub_url() . '/wp-json/upb/v1/privat/request', array(
-		'timeout'     => 20,
+		'timeout'     => 45,
 		'redirection' => 2,
 		'headers'     => array( 'Accept' => 'application/json' ),
 		'body'        => array(
@@ -504,8 +567,8 @@ function vahpp_ajax_privat_request() {
 }
 add_action( 'wp_ajax_vahpp_privat_request', 'vahpp_ajax_privat_request' );
 
-function vahpp_is_pro( $force = false ) {
-	$state = vahpp_pro_state( $force );
+function vahpp_is_pro() {
+	$state = vahpp_pro_state();
 	return isset( $state['state'] ) && in_array( $state['state'], array( 'active', 'expiring', 'unlimited' ), true )
 		&& ( empty( $state['expires'] ) || (int) $state['expires'] > time() );
 }
@@ -523,16 +586,10 @@ function vahpp_limit() { return (int) apply_filters( 'vahp_free_limit', VAHPP_FR
 function vahpp_count() { return (int) get_user_meta( get_current_user_id(), 'vahp_ops', true ); }
 function vahpp_inc( $n = 1 ) { update_user_meta( get_current_user_id(), 'vahp_ops', vahpp_count() + (int) $n ); }
 function vahpp_remaining() { return max( 0, vahpp_limit() - vahpp_count() ); }
-function vahpp_can_create( $n = 1 ) {
-	$would_exceed = vahpp_count() + (int) $n > vahpp_limit();
-	return vahpp_is_pro( $would_exceed ) || ! $would_exceed;
-}
+function vahpp_can_create( $n = 1 ) { return vahpp_is_pro() || vahpp_count() + (int) $n <= vahpp_limit(); }
 
 function vahpp_render_pro_card( $pro ) {
-	// Коли FREE-ліміт вичерпано, примусово перевіряємо білий список доменів у Pay Box.
-	$pst  = vahpp_pro_state( vahpp_count() >= vahpp_limit() );
-	$pro  = isset( $pst['state'] ) && in_array( $pst['state'], array( 'active', 'expiring', 'unlimited' ), true )
-		&& ( empty( $pst['expires'] ) || (int) $pst['expires'] > time() );
+	$pst         = vahpp_pro_state();
 	$paybox_info = $pro ? array() : vahpp_service_info();
 	if ( $pro ) :
 		?>
@@ -547,6 +604,7 @@ function vahpp_render_pro_card( $pro ) {
 			<span>📦 <?php echo esc_html( vahpp_t( 'Залишилося оголошень:', 'Listings remaining:' ) ); ?> <strong id="va_left"><?php echo (int) vahpp_remaining(); ?></strong> / <?php echo (int) vahpp_limit(); ?></span>
 		</div>
 		<p><?php echo esc_html( vahpp_t( 'Безкоштовно можна створити 25 оголошень. Після оплати PRO активується автоматично за email адміністратора без ключів.', 'Create 25 listings for free. After payment PRO activates automatically by administrator email without keys.' ) ); ?></p>
+		<p style="margin-top:0;color:#50575e;font-size:12px"><?php echo esc_html( vahpp_t( 'Перевірка ліцензії:', 'License check:' ) ); ?> <code><?php echo esc_html( vahpp_site_domain() ); ?></code> · <code><?php echo esc_html( sanitize_email( get_option( 'admin_email' ) ) ); ?></code></p>
 		<div class="va-pro-card__upgrade">
 			<div><strong>PRO</strong> · <?php echo esc_html( vahpp_pro_price() ); ?></div>
 			<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
@@ -683,6 +741,51 @@ add_action( 'wp_ajax_vahp_remove_bg', function () {
 } );
 
 /** Зовнішній футер/банер з UA Project Manager (кнопка «Всі плагіни» + реклама). */
+function vahpp_refresh_pro_action() {
+	vahpp_extend_timeout( 150 );
+	$state = vahpp_pro_state( true );
+	$is_pro = isset( $state['state'] ) && in_array( $state['state'], array( 'active', 'expiring', 'unlimited' ), true )
+		&& ( empty( $state['expires'] ) || (int) $state['expires'] > time() );
+	if ( ! $is_pro ) {
+		vahpp_service_info( true );
+	} else {
+		delete_transient( 'vahp_service_info_uk' );
+		delete_transient( 'vahp_service_info_en' );
+	}
+	$err    = vahpp_sync_error();
+	$domain = vahpp_site_domain();
+	$email  = sanitize_email( get_option( 'admin_email' ) );
+	if ( '' !== $err ) {
+		return '<div class="notice notice-error is-dismissible"><p><strong>'
+			. esc_html( vahpp_t( 'Не вдалося з’єднатися з сервером ліцензій uaserver.pp.ua:', 'Failed to reach license server uaserver.pp.ua:' ) )
+			. '</strong> <code>' . esc_html( $err ) . '</code><br>'
+			. sprintf(
+				esc_html( vahpp_t( 'Перевірено домен: %1$s · Email: %2$s. Якщо обидва сайти на одному хостингу, сервер може обмежувати або затримувати loopback-запити.', 'Checked domain: %1$s · Email: %2$s. If both sites share hosting, the server may throttle or block loopback requests.' ) ),
+				'<code>' . esc_html( $domain ) . '</code>',
+				'<code>' . esc_html( $email ) . '</code>'
+			)
+			. '</p></div>';
+	}
+	if ( $is_pro ) {
+		$env = ! empty( $state['environment'] ) ? $state['environment'] : 'live';
+		return '<div class="notice notice-success is-dismissible"><p>✅ '
+			. sprintf(
+				esc_html( vahpp_t( 'PRO активовано! Домен: %1$s · Email: %2$s · Джерело: %3$s.', 'PRO activated! Domain: %1$s · Email: %2$s · Source: %3$s.' ) ),
+				'<code>' . esc_html( $domain ) . '</code>',
+				'<code>' . esc_html( $email ) . '</code>',
+				'<code>' . esc_html( $env ) . '</code>'
+			)
+			. '</p></div>';
+	}
+	return '<div class="notice notice-warning is-dismissible"><p>'
+		. sprintf(
+			esc_html( vahpp_t( 'Зв’язок з uaserver.pp.ua успішний, але активну PRO-ліцензію не знайдено для домену %1$s та email %2$s. Ціну і способи оплати (Freemius / Приват Конверт) оновлено.', 'Connected to uaserver.pp.ua, but no active PRO license was found for domain %1$s and email %2$s. Pricing and payment methods (Freemius / Privat Konvert) refreshed.' ) ),
+			'<code>' . esc_html( $domain ) . '</code>',
+			'<code>' . esc_html( $email ) . '</code>'
+		)
+		. '</p></div>';
+}
+
 function vahpp_render_remote_footer( $force = false ) {
 	$cache_key = 'vahp_remote_footer_cfg';
 	if ( $force ) {
@@ -690,27 +793,48 @@ function vahpp_render_remote_footer( $force = false ) {
 	}
 	$cfg = get_transient( $cache_key );
 	if ( ! is_array( $cfg ) ) {
-		$cfg = array( 'all_projects_url' => '', 'project_banner_html' => '', 'ad_html' => '' );
-		$hub = vahpp_hub_url();
-		$ok  = false;
-		$r1  = wp_remote_get( $hub . '/wp-json/uapm/v1/project-config/voice-add-hivepress', array( 'timeout' => 5 ) );
-		if ( ! is_wp_error( $r1 ) && 200 === (int) wp_remote_retrieve_response_code( $r1 ) ) {
+		vahpp_extend_timeout( 120 );
+		$saved = get_option( 'vahp_remote_footer_saved', array() );
+		$cfg   = array( 'all_projects_url' => '', 'project_banner_html' => '', 'ad_html' => '' );
+		$hub   = vahpp_hub_url();
+		$ok1   = false;
+		$ok2   = false;
+		$r1    = wp_remote_get( $hub . '/wp-json/uapm/v1/project-config/voice-add-hivepress', array( 'timeout' => $force ? 45 : 35 ) );
+		if ( ! is_wp_error( $r1 ) ) {
+			$c1 = (int) wp_remote_retrieve_response_code( $r1 );
 			$d1 = json_decode( wp_remote_retrieve_body( $r1 ), true );
-			if ( is_array( $d1 ) ) {
-				$ok                         = true;
+			if ( 200 === $c1 && is_array( $d1 ) ) {
+				$ok1                        = true;
 				$cfg['all_projects_url']    = ! empty( $d1['all_projects_url'] ) ? esc_url_raw( $d1['all_projects_url'] ) : '';
 				$cfg['project_banner_html'] = ! empty( $d1['project_banner_html'] ) ? (string) $d1['project_banner_html'] : '';
+			} elseif ( 404 === $c1 && is_array( $d1 ) ) {
+				$ok1 = true;
 			}
 		}
-		$r2 = wp_remote_get( $hub . '/wp-json/uapm/v1/ad/voice-add-hivepress', array( 'timeout' => 5 ) );
-		if ( ! is_wp_error( $r2 ) && 200 === (int) wp_remote_retrieve_response_code( $r2 ) ) {
+		$r2 = wp_remote_get( $hub . '/wp-json/uapm/v1/ad/voice-add-hivepress', array( 'timeout' => $force ? 45 : 35 ) );
+		if ( ! is_wp_error( $r2 ) ) {
+			$c2 = (int) wp_remote_retrieve_response_code( $r2 );
 			$d2 = json_decode( wp_remote_retrieve_body( $r2 ), true );
-			if ( is_array( $d2 ) && ! empty( $d2['html'] ) ) {
-				$ok             = true;
-				$cfg['ad_html'] = (string) $d2['html'];
+			if ( 200 === $c2 && is_array( $d2 ) ) {
+				$ok2            = true;
+				$cfg['ad_html'] = ! empty( $d2['html'] ) ? (string) $d2['html'] : '';
+			} elseif ( 404 === $c2 && is_array( $d2 ) ) {
+				$ok2 = true;
 			}
 		}
-		set_transient( $cache_key, $cfg, $ok ? 10 * MINUTE_IN_SECONDS : 2 * MINUTE_IN_SECONDS );
+		if ( $ok1 && $ok2 ) {
+			set_transient( $cache_key, $cfg, 12 * HOUR_IN_SECONDS );
+			update_option( 'vahp_remote_footer_saved', $cfg, false );
+		} else {
+			if ( is_array( $saved ) && ( ! empty( $saved['all_projects_url'] ) || ! empty( $saved['project_banner_html'] ) || ! empty( $saved['ad_html'] ) ) ) {
+				$cfg = array(
+					'all_projects_url'    => ! empty( $cfg['all_projects_url'] ) ? $cfg['all_projects_url'] : ( ! empty( $saved['all_projects_url'] ) ? $saved['all_projects_url'] : '' ),
+					'project_banner_html' => ! empty( $cfg['project_banner_html'] ) ? $cfg['project_banner_html'] : ( ! empty( $saved['project_banner_html'] ) ? $saved['project_banner_html'] : '' ),
+					'ad_html'             => ! empty( $cfg['ad_html'] ) ? $cfg['ad_html'] : ( ! empty( $saved['ad_html'] ) ? $saved['ad_html'] : '' ),
+				);
+			}
+			set_transient( $cache_key, $cfg, 5 * MINUTE_IN_SECONDS );
+		}
 	}
 	if ( empty( $cfg['all_projects_url'] ) && empty( $cfg['project_banner_html'] ) && empty( $cfg['ad_html'] ) ) {
 		return;
