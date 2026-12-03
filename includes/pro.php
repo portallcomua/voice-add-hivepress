@@ -387,7 +387,9 @@ function vahpp_pro_state( $force = false ) {
 	if ( $email && is_email( $email ) ) {
 		$body['email'] = $email;
 	}
-	$response = wp_remote_post( vahpp_hub_url() . '/wp-json/upb/v1/license/status', array(
+	// UA Pay Box exposes the public email/domain license check at /status.
+	// /license/status is not a registered route and always caused a 404.
+	$response = wp_remote_post( vahpp_hub_url() . '/wp-json/upb/v1/status', array(
 		'timeout'     => 12,
 		'redirection' => 2,
 		'headers'     => array( 'Accept' => 'application/json' ),
@@ -397,22 +399,29 @@ function vahpp_pro_state( $force = false ) {
 	if ( is_wp_error( $response ) ) {
 		return $valid_cached && $checked && ( time() - $checked ) <= 7 * DAY_IN_SECONDS
 			? $cache
-			: array( 'state' => 'free', 'expires' => 0, 'checked' => $checked, 'email' => $email, 'domain' => $domain, 'verified_live' => false );
+			: array( 'state' => 'free', 'expires' => 0, 'checked' => $checked, 'email' => $email, 'domain' => $domain, 'verified_live' => false, 'error' => sanitize_text_field( $response->get_error_message() ) );
 	}
 	$code = (int) wp_remote_retrieve_response_code( $response );
 	$data = json_decode( wp_remote_retrieve_body( $response ), true );
-	if ( 200 !== $code || ! is_array( $data ) || ! array_key_exists( 'valid', $data ) || ! array_key_exists( 'environment', $data ) ) {
+	if ( 200 !== $code || ! is_array( $data ) || ( ! array_key_exists( 'premium', $data ) && ! array_key_exists( 'state', $data ) ) ) {
 		return $valid_cached && $checked && ( time() - $checked ) <= 7 * DAY_IN_SECONDS
 			? $cache
-			: array( 'state' => 'free', 'expires' => 0, 'checked' => $checked, 'email' => $email, 'domain' => $domain, 'verified_live' => false );
+			: array( 'state' => 'free', 'expires' => 0, 'checked' => $checked, 'email' => $email, 'domain' => $domain, 'verified_live' => false, 'error' => 'UA Pay Box HTTP ' . $code );
 	}
 
-	$environment = isset( $data['environment'] ) ? strtolower( trim( (string) $data['environment'] ) ) : '';
-	$is_live = in_array( $environment, array( 'production', 'live', 'whitelist', 'privat_konvert', 'manual', 'gift', '0' ), true )
+	// /status returns premium/state/expires (not valid/environment/expires).
+	// Keep legacy field support so older Pay Box responses remain compatible.
+	$environment = isset( $data['environment'] ) ? strtolower( trim( (string) $data['environment'] ) ) : 'production';
+	$is_live = in_array( $environment, array( 'production', 'live', 'whitelist', 'privat_konvert', 'manual', 'gift', '0', '' ), true )
 		|| ( isset( $data['environment'] ) && 0 === $data['environment'] );
-	$valid   = in_array( $data['valid'], array( true, 1, '1', 'true', 'yes' ), true );
+	$valid = isset( $data['premium'] )
+		? in_array( $data['premium'], array( true, 1, '1', 'true', 'yes' ), true )
+		: ( isset( $data['valid'] ) && in_array( $data['valid'], array( true, 1, '1', 'true', 'yes' ), true ) );
+	$reported_state = isset( $data['state'] ) ? sanitize_key( $data['state'] ) : '';
+	$valid = $valid || in_array( $reported_state, array( 'active', 'expiring', 'unlimited' ), true );
 	$active  = $valid && $is_live;
-	$expires = isset( $data['expires'] ) ? absint( $data['expires'] ) : 0;
+	$expires = isset( $data['expires'] ) ? absint( $data['expires'] ) : ( isset( $data['expires_at'] ) ? strtotime( (string) $data['expires_at'] ) : 0 );
+	$expires = $expires > 0 ? $expires : 0;
 	$state   = array(
 		'state'         => $active ? ( $expires ? 'active' : 'unlimited' ) : 'free',
 		'expires'       => $active ? $expires : 0,
