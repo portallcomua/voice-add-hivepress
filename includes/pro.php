@@ -389,11 +389,11 @@ function vahpp_pro_state( $force = false ) {
 	}
 	// UA Pay Box exposes the public email/domain license check at /status.
 	// /license/status is not a registered route and always caused a 404.
-	$response = wp_remote_post( vahpp_hub_url() . '/wp-json/upb/v1/status', array(
+	$status_url = add_query_arg( $body, vahpp_hub_url() . '/wp-json/upb/v1/status' );
+	$response = wp_remote_get( $status_url, array(
 		'timeout'     => 12,
 		'redirection' => 2,
 		'headers'     => array( 'Accept' => 'application/json' ),
-		'body'        => $body,
 	) );
 
 	if ( is_wp_error( $response ) ) {
