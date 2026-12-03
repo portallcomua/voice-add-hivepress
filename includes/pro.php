@@ -375,7 +375,8 @@ function vahpp_pro_state( $force = false ) {
 	$verified_live = $same_email && $same_domain && ! empty( $cache['verified_live'] );
 	$valid_cached  = $verified_live && isset( $cache['state'] ) && in_array( $cache['state'], array( 'active', 'unlimited' ), true );
 
-	if ( ! $force && $verified_live && $checked && ( time() - $checked ) < 5 * MINUTE_IN_SECONDS ) {
+	$cache_ttl = isset( $cache['state'] ) && in_array( $cache['state'], array( 'active', 'expiring', 'unlimited' ), true ) ? 5 * MINUTE_IN_SECONDS : 20;
+	if ( ! $force && $verified_live && $checked && ( time() - $checked ) < $cache_ttl ) {
 		return $cache;
 	}
 	if ( ( ! $email || ! is_email( $email ) ) && '' === $domain ) {
@@ -494,8 +495,8 @@ function vahpp_ajax_privat_request() {
 }
 add_action( 'wp_ajax_vahpp_privat_request', 'vahpp_ajax_privat_request' );
 
-function vahpp_is_pro() {
-	$state = vahpp_pro_state();
+function vahpp_is_pro( $force = false ) {
+	$state = vahpp_pro_state( $force );
 	return isset( $state['state'] ) && in_array( $state['state'], array( 'active', 'expiring', 'unlimited' ), true )
 		&& ( empty( $state['expires'] ) || (int) $state['expires'] > time() );
 }
@@ -513,10 +514,16 @@ function vahpp_limit() { return (int) apply_filters( 'vahp_free_limit', VAHPP_FR
 function vahpp_count() { return (int) get_user_meta( get_current_user_id(), 'vahp_ops', true ); }
 function vahpp_inc( $n = 1 ) { update_user_meta( get_current_user_id(), 'vahp_ops', vahpp_count() + (int) $n ); }
 function vahpp_remaining() { return max( 0, vahpp_limit() - vahpp_count() ); }
-function vahpp_can_create( $n = 1 ) { return vahpp_is_pro() || vahpp_count() + (int) $n <= vahpp_limit(); }
+function vahpp_can_create( $n = 1 ) {
+	$would_exceed = vahpp_count() + (int) $n > vahpp_limit();
+	return vahpp_is_pro( $would_exceed ) || ! $would_exceed;
+}
 
 function vahpp_render_pro_card( $pro ) {
-	$pst         = vahpp_pro_state();
+	// Коли FREE-ліміт вичерпано, примусово перевіряємо білий список доменів у Pay Box.
+	$pst  = vahpp_pro_state( vahpp_count() >= vahpp_limit() );
+	$pro  = isset( $pst['state'] ) && in_array( $pst['state'], array( 'active', 'expiring', 'unlimited' ), true )
+		&& ( empty( $pst['expires'] ) || (int) $pst['expires'] > time() );
 	$paybox_info = $pro ? array() : vahpp_service_info();
 	if ( $pro ) :
 		?>
