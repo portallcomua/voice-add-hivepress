@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="260" viewBox="0 0 900 260" role="img" aria-labelledby="t d">
+<title id="t">BookMarket — дошка оголошень</title><desc id="d">Логотип маркетплейсу з піктограмою дошки оголошень</desc>
+<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#ff7a18"/><stop offset="1" stop-color="#e83e62"/></linearGradient></defs>
+<rect x="12" y="12" width="236" height="236" rx="54" fill="url(#g)"/>
+<rect x="56" y="52" width="148" height="150" rx="18" fill="#fff"/>
+<rect x="77" y="76" width="106" height="14" rx="7" fill="#172554"/>
+<rect x="77" y="105" width="45" height="43" rx="8" fill="#ffb454"/>
+<rect x="132" y="105" width="51" height="10" rx="5" fill="#cbd5e1"/>
+<rect x="132" y="123" width="42" height="8" rx="4" fill="#e2e8f0"/>
+<rect x="77" y="160" width="106" height="8" rx="4" fill="#cbd5e1"/>
+<circle cx="188" cy="190" r="31" fill="#172554" stroke="#fff" stroke-width="8"/>
+<path d="M188 174v32M172 190h32" stroke="#fff" stroke-width="9" stroke-linecap="round"/>
+<text x="285" y="125" font-family="Arial,Helvetica,sans-serif" font-size="86" font-weight="800" fill="#172554">Book<tspan fill="#ef5a38">Market</tspan></text>
+<text x="292" y="177" font-family="Arial,Helvetica,sans-serif" font-size="27" font-weight="600" letter-spacing="5" fill="#64748b">ТВОЯ ДОШКА ОГОЛОШЕНЬ</text>
+</svg>
