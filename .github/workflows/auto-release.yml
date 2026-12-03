@@ -47,6 +47,7 @@ jobs:
           rsync -a ./ "$PLUGIN_ROOT/" \
             --exclude='.git/' \
             --exclude='.github/' \
+            --exclude='marketing-assets/' \
             --exclude='voice-add-hivepress.zip'
           (cd "$PACKAGE_ROOT" && zip -qr "$GITHUB_WORKSPACE/voice-add-hivepress.zip" voice-add-hivepress)
           test -s "$GITHUB_WORKSPACE/voice-add-hivepress.zip"
