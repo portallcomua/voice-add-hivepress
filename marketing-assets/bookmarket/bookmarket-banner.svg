@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630" role="img" aria-labelledby="t">
+<title id="t">BookMarket — готовий сайт оголошень</title>
+<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#fff7ed"/><stop offset="1" stop-color="#ffe4e6"/></linearGradient><linearGradient id="accent" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#ff8a24"/><stop offset="1" stop-color="#e83e62"/></linearGradient></defs>
+<rect width="1200" height="630" rx="34" fill="url(#bg)"/>
+<circle cx="1060" cy="80" r="190" fill="#fb923c" opacity=".12"/><circle cx="105" cy="590" r="210" fill="#e11d48" opacity=".08"/>
+<rect x="70" y="74" width="1060" height="482" rx="32" fill="#fff" stroke="#f1f5f9" stroke-width="3"/>
+<rect x="70" y="74" width="1060" height="84" rx="32" fill="#172554"/>
+<rect x="70" y="124" width="1060" height="34" fill="#172554"/>
+<rect x="105" y="96" width="44" height="44" rx="12" fill="url(#accent)"/><rect x="116" y="107" width="22" height="22" rx="4" fill="#fff"/>
+<text x="165" y="130" font-family="Arial,sans-serif" font-size="35" font-weight="800" fill="#fff">BookMarket</text>
+<rect x="710" y="102" width="170" height="28" rx="14" fill="#334155"/><rect x="900" y="102" width="190" height="28" rx="14" fill="url(#accent)"/>
+<text x="115" y="237" font-family="Arial,sans-serif" font-size="56" font-weight="800" fill="#172554">Власний маркетплейс</text>
+<text x="115" y="301" font-family="Arial,sans-serif" font-size="56" font-weight="800" fill="#e85b3d">під ключ</text>
+<text x="118" y="350" font-family="Arial,sans-serif" font-size="24" fill="#64748b">Оголошення • магазини • голосове додавання • Нова Пошта</text>
+<g transform="translate(120 398)"><rect width="210" height="104" rx="18" fill="#fff7ed" stroke="#fed7aa"/><text x="24" y="45" font-size="34">🎤</text><text x="24" y="78" font-family="Arial" font-size="18" font-weight="700" fill="#334155">Голосові оголошення</text></g>
+<g transform="translate(350 398)"><rect width="210" height="104" rx="18" fill="#eff6ff" stroke="#bfdbfe"/><text x="24" y="45" font-size="34">🏪</text><text x="24" y="78" font-family="Arial" font-size="18" font-weight="700" fill="#334155">Власні магазини</text></g>
+<g transform="translate(580 398)"><rect width="210" height="104" rx="18" fill="#f0fdf4" stroke="#bbf7d0"/><text x="24" y="45" font-size="34">📦</text><text x="24" y="78" font-family="Arial" font-size="18" font-weight="700" fill="#334155">Нова Пошта</text></g>
+<g transform="translate(810 398)"><rect width="280" height="104" rx="18" fill="#fff1f2" stroke="#fecdd3"/><text x="24" y="45" font-size="34">📱</text><text x="24" y="78" font-family="Arial" font-size="18" font-weight="700" fill="#334155">Зручна робота зі смартфона</text></g>
+</svg>
