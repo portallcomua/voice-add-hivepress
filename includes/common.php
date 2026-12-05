@@ -70,6 +70,8 @@ function vahpp_setup() {
 	add_option( 'vahp_rbg_api', '' );
 	add_option( 'vahpp_lang', 'auto' );
 	add_option( 'vahp_allowed_roles', array( 'administrator', 'vahp_manager' ) );
+	delete_transient( 'vahp_remote_footer_cfg' );
+	delete_transient( 'vahp_remote_footer_cfg_v2' );
 	update_option( 'vahp_ver', VAHPP_VERSION );
 }
 add_action( 'admin_init', function () {
@@ -472,6 +474,7 @@ add_action( 'admin_enqueue_scripts', function ( $hook ) {
 		'exportedLbl'   => vahpp_t( 'Експортовано', 'Exported' ),
 		'warningsLbl'   => vahpp_t( 'Попередження', 'Warnings' ),
 		'errorsLbl'     => vahpp_t( 'Помилки', 'Errors' ),
+		'viewImported'  => vahpp_t( 'Перейти до оголошень', 'Go to listings' ),
 		'netErr'        => vahpp_t( 'Помилка зʼєднання', 'Connection error' ),
 		'remove'        => vahpp_t( 'Натисніть, щоб видалити фото', 'Tap to remove photo' ),
 		'printTitle'    => vahpp_t( 'Інструкція', 'Instruction' ),
@@ -480,7 +483,8 @@ add_action( 'admin_enqueue_scripts', function ( $hook ) {
 		'vahp-app',
 		'VA_CFG',
 		array(
-			'ajax'       => admin_url( 'admin-ajax.php' ),
+			'ajax'        => admin_url( 'admin-ajax.php' ),
+			'importedUrl' => admin_url( 'edit.php?post_type=hp_listing' ),
 			'nonce'      => wp_create_nonce( 'vahp_nonce' ),
 			'actions'    => array(
 				'save'         => 'vahp_save',
@@ -504,18 +508,7 @@ function vahpp_page_main() {
 	if ( ! current_user_can( 'vahp_use' ) ) {
 		wp_die( esc_html( vahpp_t( 'Доступ заборонено', 'Access denied' ) ) );
 	}
-	$has_pro    = vahpp_pro_module_loaded();
-	$pro_notice = '';
-	$force_foot = false;
-	if ( $has_pro && ! empty( $_GET['vahp_refresh_pro'] ) && isset( $_GET['_wpnonce'] ) && wp_verify_nonce( sanitize_text_field( wp_unslash( $_GET['_wpnonce'] ) ), 'vahp_refresh_pro' ) ) {
-		if ( function_exists( 'vahpp_refresh_pro_action' ) ) {
-			$pro_notice = vahpp_refresh_pro_action();
-		} else {
-			if ( function_exists( 'vahpp_pro_state' ) ) { vahpp_pro_state( true ); }
-			if ( function_exists( 'vahpp_service_info' ) && ! vahpp_is_pro() ) { vahpp_service_info( true ); }
-			$pro_notice = '<div class="notice notice-info is-dismissible"><p>' . esc_html( vahpp_t( 'Статус оновлено.', 'Status refreshed.' ) ) . '</p></div>';
-		}
-	}
+	$has_pro = vahpp_pro_module_loaded();
 	$pro     = vahpp_is_pro();
 	$draft   = '1' === get_option( 'vahp_draft', '0' );
 	$has_rbg = $has_pro && '' !== (string) get_option( 'vahp_rbg_api', '' );
@@ -532,7 +525,6 @@ function vahpp_page_main() {
 			</div>
 		</div>
 
-		<?php echo $pro_notice; // phpcs:ignore ?>
 		<?php vahpp_render_pro_card( $pro ); ?>
 
 		<video id="va_cam" autoplay playsinline muted></video>
@@ -575,10 +567,10 @@ function vahpp_page_main() {
 					<label><input type="radio" name="va_csv_mode" value="create" checked> <?php echo esc_html( vahpp_t( 'Додати як нові', 'Add as new' ) ); ?></label>
 					<label><input type="radio" name="va_csv_mode" value="id"> <?php echo esc_html( vahpp_t( 'Оновити за ID', 'Update by ID' ) ); ?></label>
 					<label><input type="radio" name="va_csv_mode" value="sku"> <?php echo esc_html( vahpp_t( 'Оновити за Артикулом (SKU)', 'Update by SKU' ) ); ?></label>
-					<label class="va-csv-batch-lbl">
-						<span><?php echo esc_html( vahpp_t( 'Пакет:', 'Batch:' ) ); ?></span>
+					<label class="va-csv-batch-lbl" title="<?php echo esc_attr( vahpp_t( 'Скільки оголошень обробляється за 1 запит (пакет), щоб не спрацьовував таймаут хостингу', 'How many listings are processed per AJAX request to avoid host timeouts' ) ); ?>">
+						<span><?php echo esc_html( vahpp_t( 'Пакет (за 1 запит):', 'Batch (per request):' ) ); ?></span>
 						<select id="va_csv_batch_size">
-							<option value="auto" selected><?php echo esc_html( vahpp_t( 'Авто (15–30)', 'Auto (15–30)' ) ); ?></option>
+							<option value="auto" selected><?php echo esc_html( vahpp_t( 'Авто (10–30)', 'Auto (10–30)' ) ); ?></option>
 							<option value="10">10</option>
 							<option value="25">25</option>
 							<option value="50">50</option>
@@ -596,6 +588,17 @@ function vahpp_page_main() {
 				<button type="button" id="va_import" class="va-btn va-blue">📥 <?php echo esc_html( vahpp_t( 'Імпортувати CSV', 'Import CSV' ) ); ?></button>
 				<button type="button" id="va_import_stop" class="button" style="display:none">🛑 <?php echo esc_html( vahpp_t( 'Зупинити', 'Stop' ) ); ?></button>
 			</div>
+
+			<div id="va_csv_prog_wrap" class="va-prog-wrap" style="display:none">
+				<div class="va-prog-bar-bg">
+					<div id="va_csv_prog_bar" class="va-prog-bar" style="width:0%"></div>
+				</div>
+				<div class="va-prog-foot">
+					<div id="va_csv_prog_text" class="va-prog-text"></div>
+					<a id="va_csv_view_imported" class="button button-primary" href="#" target="_blank" rel="noopener" style="display:none"></a>
+				</div>
+			</div>
+			<div id="va_csv_msg" class="va-msg"></div>
 
 			<div id="va_csv_map_wrap" class="va-csv-map" style="display:none">
 				<div class="va-csv-map__head">
@@ -621,13 +624,6 @@ function vahpp_page_main() {
 				</div>
 			</div>
 
-			<div id="va_csv_prog_wrap" class="va-prog-wrap" style="display:none">
-				<div class="va-prog-bar-bg">
-					<div id="va_csv_prog_bar" class="va-prog-bar" style="width:0%"></div>
-				</div>
-				<div id="va_csv_prog_text" class="va-prog-text"></div>
-			</div>
-
 			<p class="va-csv-exports">
 				<a class="button" href="<?php echo esc_url( $exp_url . '&tpl=1' ); ?>">⬇️ <?php echo esc_html( vahpp_t( 'Шаблон CSV', 'CSV template' ) ); ?></a>
 				<button type="button" id="va_exp_semi" class="button va-exp-btn" data-sep=";">📤 <?php echo esc_html( vahpp_t( 'Експорт (Excel «;»)', 'Export (Excel “;”)' ) ); ?></button>
@@ -640,7 +636,6 @@ function vahpp_page_main() {
 				</div>
 				<div id="va_exp_prog_text" class="va-prog-text"></div>
 			</div>
-			<div id="va_csv_msg" class="va-msg"></div>
 		</div>
 
 		<!-- ІНСТРУКЦІЇ -->
@@ -648,7 +643,7 @@ function vahpp_page_main() {
 			<h2>📖 <?php echo esc_html( vahpp_t( 'Інструкції', 'Instructions' ) ); ?></h2>
 			<?php vahpp_render_instructions(); ?>
 		</div>
-		<?php vahpp_render_remote_footer( $force_foot ); ?>
+		<?php vahpp_render_remote_footer( false ); ?>
 	</div>
 	<?php
 }
@@ -774,14 +769,15 @@ function vahpp_import_mapped_rows( array $rows_in, $opts = array() ) {
 	}
 	@set_time_limit( 0 );
 
-	$created   = 0;
-	$updated   = 0;
-	$skipped   = 0;
-	$failed    = 0;
-	$errors    = array();
-	$warnings  = array();
-	$stopped   = false;
-	$processed = 0;
+	$created      = 0;
+	$updated      = 0;
+	$skipped      = 0;
+	$failed       = 0;
+	$imported_ids = array();
+	$errors       = array();
+	$warnings     = array();
+	$stopped      = false;
+	$processed    = 0;
 
 	$defer_terms = function_exists( 'wp_defer_term_counting' );
 	if ( $defer_terms ) {
@@ -804,7 +800,7 @@ function vahpp_import_mapped_rows( array $rows_in, $opts = array() ) {
 					continue;
 				}
 				if ( '__images' === $k ) {
-					$parts = array_filter( array_map( 'trim', preg_split( '/[\r\n,]+/u', $v ) ) );
+					$parts = array_filter( array_map( 'trim', preg_split( '/[\r\n,;|]+/u', $v ) ) );
 					$urls  = array_merge( $urls, $parts );
 				} else {
 					$data[ $k ] = $v;
@@ -842,6 +838,7 @@ function vahpp_import_mapped_rows( array $rows_in, $opts = array() ) {
 					continue;
 				}
 				$updated++;
+				$imported_ids[] = (int) $target_id;
 				if ( ! empty( $res['warnings'] ) ) {
 					foreach ( (array) $res['warnings'] as $w ) {
 						if ( count( $warnings ) < 20 ) {
@@ -875,6 +872,9 @@ function vahpp_import_mapped_rows( array $rows_in, $opts = array() ) {
 				continue;
 			}
 			$created++;
+			if ( ! empty( $res['id'] ) ) {
+				$imported_ids[] = (int) $res['id'];
+			}
 			if ( ! empty( $res['warnings'] ) ) {
 				foreach ( (array) $res['warnings'] as $w ) {
 					if ( count( $warnings ) < 20 ) {
@@ -898,6 +898,7 @@ function vahpp_import_mapped_rows( array $rows_in, $opts = array() ) {
 		'updated'   => $updated,
 		'skipped'   => $skipped,
 		'failed'    => $failed,
+		'ids'       => array_values( array_unique( array_filter( array_map( 'absint', $imported_ids ) ) ) ),
 		'warnings'  => $warnings,
 		'errors'    => $errors,
 		'stopped'   => $stopped,
@@ -966,6 +967,7 @@ add_action( 'wp_ajax_vahp_import_batch', function () {
 	$mode           = isset( $_POST['mode'] ) ? sanitize_key( wp_unslash( $_POST['mode'] ) ) : 'create';
 	$create_missing = ! isset( $_POST['create_missing'] ) || '0' !== (string) wp_unslash( $_POST['create_missing'] );
 	$row_offset     = isset( $_POST['row_offset'] ) ? absint( $_POST['row_offset'] ) : 0;
+	$token          = isset( $_POST['import_token'] ) ? preg_replace( '/[^a-zA-Z0-9_-]/', '', (string) wp_unslash( $_POST['import_token'] ) ) : '';
 
 	$res = vahpp_import_mapped_rows( $rows, array(
 		'mode'           => $mode,
@@ -975,7 +977,48 @@ add_action( 'wp_ajax_vahp_import_batch', function () {
 	if ( is_wp_error( $res ) ) {
 		wp_send_json_error( $res->get_error_message() );
 	}
+	if ( '' !== $token && ! empty( $res['ids'] ) ) {
+		$tkey = 'vahp_imp_' . get_current_user_id() . '_' . substr( $token, 0, 32 );
+		$prev = get_transient( $tkey );
+		$all  = array_values( array_unique( array_merge( is_array( $prev ) ? $prev : array(), $res['ids'] ) ) );
+		set_transient( $tkey, $all, 12 * HOUR_IN_SECONDS );
+	}
 	wp_send_json_success( $res );
+} );
+
+add_action( 'pre_get_posts', function ( $q ) {
+	if ( ! is_admin() || ! $q->is_main_query() || empty( $_GET['vahp_imp'] ) ) {
+		return;
+	}
+	if ( 'hp_listing' !== $q->get( 'post_type' ) ) {
+		return;
+	}
+	$token = preg_replace( '/[^a-zA-Z0-9_-]/', '', (string) wp_unslash( $_GET['vahp_imp'] ) );
+	$ids   = $token ? get_transient( 'vahp_imp_' . get_current_user_id() . '_' . substr( $token, 0, 32 ) ) : false;
+	if ( is_array( $ids ) && ! empty( $ids ) ) {
+		$q->set( 'post__in', array_map( 'absint', $ids ) );
+		$q->set( 'orderby', 'post__in' );
+	} else {
+		$q->set( 'post__in', array( 0 ) );
+	}
+} );
+
+add_action( 'admin_notices', function () {
+	if ( empty( $_GET['vahp_imp'] ) || ! function_exists( 'get_current_screen' ) ) {
+		return;
+	}
+	$scr = get_current_screen();
+	if ( ! $scr || 'edit-hp_listing' !== $scr->id ) {
+		return;
+	}
+	$token = preg_replace( '/[^a-zA-Z0-9_-]/', '', (string) wp_unslash( $_GET['vahp_imp'] ) );
+	$ids   = $token ? get_transient( 'vahp_imp_' . get_current_user_id() . '_' . substr( $token, 0, 32 ) ) : false;
+	$cnt   = is_array( $ids ) ? count( $ids ) : 0;
+	$all_u = admin_url( 'edit.php?post_type=hp_listing' );
+	echo '<div class="notice notice-info is-dismissible"><p>';
+	echo esc_html( sprintf( vahpp_t( 'Показано лише щойно імпортовані оголошення (%d шт.).', 'Showing only newly imported listings (%d items).' ), $cnt ) );
+	echo ' <a class="button button-small" href="' . esc_url( $all_u ) . '">' . esc_html( vahpp_t( 'Показати всі оголошення', 'Show all listings' ) ) . '</a>';
+	echo '</p></div>';
 } );
 
 add_action( 'wp_ajax_vahp_import', function () {

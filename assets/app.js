@@ -592,6 +592,7 @@
 	var progWrap = $('va_csv_prog_wrap');
 	var progBar = $('va_csv_prog_bar');
 	var progText = $('va_csv_prog_text');
+	var viewImpBtn = $('va_csv_view_imported');
 	var imp = $('va_import');
 	var impStop = $('va_import_stop');
 
@@ -692,6 +693,9 @@
 		csvState.dataRows = matrix.slice(1);
 		csvState.mapping = csvState.headers.map(autoMatchHeader);
 		if (analyzeBtn) { analyzeBtn.style.display = 'inline-block'; }
+		if (viewImpBtn) { viewImpBtn.style.display = 'none'; viewImpBtn.href = '#'; }
+		if (progWrap) { progWrap.style.display = 'none'; }
+		if (progBar) { progBar.style.width = '0%'; progBar.classList.remove('is-done'); }
 		renderMappingTable();
 		say(out, '', '');
 		return true;
@@ -718,11 +722,13 @@
 		});
 	}
 
-	function setImportProgress(done, total, stats) {
+	function setImportProgress(done, total, stats, isDone) {
 		if (!progWrap || !progBar || !progText) { return; }
 		progWrap.style.display = 'block';
-		var pct = total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+		var pct = isDone ? 100 : (total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0);
 		progBar.style.width = pct + '%';
+		if (isDone) { progBar.classList.add('is-done'); }
+		else { progBar.classList.remove('is-done'); }
 		progText.textContent =
 			pct + '% · ' + S.processedLbl + ': ' + done.toLocaleString() + ' / ' + total.toLocaleString() + ' ' + S.rowsCount +
 			' · ' + S.created_n + ': ' + stats.created +
@@ -736,6 +742,15 @@
 			importAbort = true;
 			impStop.disabled = true;
 		});
+	}
+	var imgFolderSel = $('va_csv_img_folder');
+	var imgFolderCustom = $('va_csv_img_folder_custom');
+	if (imgFolderSel && imgFolderCustom) {
+		var syncFolderCustom = function () {
+			imgFolderCustom.style.display = imgFolderSel.value === '__custom__' ? 'inline-block' : 'none';
+		};
+		imgFolderSel.addEventListener('change', syncFolderCustom);
+		syncFolderCustom();
 	}
 
 	if (imp) {
@@ -758,28 +773,38 @@
 					if (!key) { continue; }
 					var val = rawRow[c] != null ? String(rawRow[c]).trim() : '';
 					if (!val) { continue; }
-					if (key === '__images' && obj[key]) { obj[key] += ',' + val; }
+					if (key === '__images' && obj[key]) { obj[key] += '|' + val; }
 					else { obj[key] = val; }
 				}
 				return obj;
-			});
+			}).filter(function (o) { return Object.keys(o).length > 0; });
+			if (!mappedRows.length) { say(out, '❌ ' + S.noCsvRows, 'is-err'); return; }
 
 			var hasImagesCol = csvState.mapping.indexOf('__images') !== -1;
-			var selBatch = $('va_csv_batch_size') ? $('va_csv_batch_size').value : 'auto';
-			var batchSize = selBatch === 'auto' ? (hasImagesCol ? 12 : 30) : Math.max(5, parseInt(selBatch, 10) || 25);
+			var batchSize = hasImagesCol ? 10 : 30;
 			var mode = getCsvMode();
 			var cm = $('va_csv_create_missing');
 			var createMissing = cm && !cm.checked ? '0' : '1';
+			var imgFolderEl = $('va_csv_img_folder');
+			var imgCustomEl = $('va_csv_img_folder_custom');
+			var imgFolder = '';
+			if (imgFolderEl) {
+				imgFolder = imgFolderEl.value === '__custom__' ? (imgCustomEl ? imgCustomEl.value.trim() : '') : imgFolderEl.value;
+			}
+			var noThumbsEl = $('va_csv_no_thumbs');
+			var noThumbs = noThumbsEl && !noThumbsEl.checked ? '0' : '1';
+			var importToken = Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
 
 			importAbort = false;
 			imp.disabled = true;
 			if (impStop) { impStop.style.display = 'inline-block'; impStop.disabled = false; }
+			if (viewImpBtn) { viewImpBtn.style.display = 'none'; viewImpBtn.href = '#'; }
 			say(out, '⏳ ' + S.importing);
 
-			var stats = { created: 0, updated: 0, skipped: 0, failed: 0, errors: [], warnings: [], stopped: false, left: -1 };
+			var stats = { created: 0, updated: 0, skipped: 0, failed: 0, ids: [], errors: [], warnings: [], stopped: false, left: -1 };
 			var total = mappedRows.length;
 			var idx = 0;
-			setImportProgress(0, total, stats);
+			setImportProgress(0, total, stats, false);
 
 			try {
 				while (idx < total && !importAbort) {
@@ -793,13 +818,18 @@
 						fd.append('mode', mode);
 						fd.append('create_missing', createMissing);
 						fd.append('row_offset', String(idx));
+						fd.append('import_token', importToken);
+						fd.append('img_folder', imgFolder);
+						fd.append('no_thumbs', noThumbs);
 						fd.append('rows', JSON.stringify(slice));
 
 						try {
+							var t0 = Date.now();
 							var resp = await fetch(C.ajax, { method: 'POST', credentials: 'same-origin', body: fd });
 							if (!resp.ok) {
-								if (curBatch > 5) {
-									curBatch = Math.max(5, Math.floor(curBatch / 2));
+								if (curBatch > 2) {
+									curBatch = Math.max(2, Math.floor(curBatch / 2));
+									batchSize = curBatch;
 									continue;
 								}
 								throw new Error('HTTP ' + resp.status);
@@ -809,27 +839,52 @@
 								throw new Error(r && r.data ? String(r.data) : 'Error');
 							}
 							var d = r.data || {};
+							var elapsed = Date.now() - t0;
+							if (!d.stopped) {
+								if (elapsed < 1200) {
+									batchSize = Math.min(hasImagesCol ? 25 : 60, curBatch + 5);
+								} else if (elapsed > 10000) {
+									batchSize = Math.max(4, Math.floor(curBatch / 2));
+								} else {
+									batchSize = curBatch;
+								}
+							}
 							stats.created += Number(d.created || 0);
 							stats.updated += Number(d.updated || 0);
 							stats.skipped += Number(d.skipped || 0);
 							stats.failed += Number(d.failed || 0);
+							if (Array.isArray(d.ids)) {
+								d.ids.forEach(function (nid) {
+									nid = Number(nid);
+									if (nid > 0 && stats.ids.indexOf(nid) === -1) { stats.ids.push(nid); }
+								});
+							}
 							if (Array.isArray(d.errors)) { stats.errors = stats.errors.concat(d.errors).slice(0, 25); }
 							if (Array.isArray(d.warnings)) { stats.warnings = stats.warnings.concat(d.warnings).slice(0, 25); }
 							if (typeof d.left === 'number') { stats.left = d.left; }
 							if (d.stopped) { stats.stopped = true; }
-							idx += slice.length;
-							setImportProgress(idx, total, stats);
+							idx += d.stopped && typeof d.processed === 'number' ? Math.max(0, Number(d.processed)) : slice.length;
+							setImportProgress(idx, total, stats, !stats.stopped && idx >= total);
 							sent = true;
 							if (stats.stopped) { break; }
 						} catch (batchErr) {
-							if (curBatch > 5) {
-								curBatch = Math.max(5, Math.floor(curBatch / 2));
+							if (curBatch > 2) {
+								curBatch = Math.max(2, Math.floor(curBatch / 2));
+								batchSize = curBatch;
 								continue;
 							}
 							throw batchErr;
 						}
 					}
 					if (stats.stopped) { break; }
+				}
+				if (!importAbort && !stats.stopped) {
+					setImportProgress(total, total, stats, true);
+				}
+				if (viewImpBtn && stats.ids.length && C.importedUrl) {
+					viewImpBtn.href = C.importedUrl + (C.importedUrl.indexOf('?') === -1 ? '?' : '&') + 'vahp_imp=' + encodeURIComponent(importToken);
+					viewImpBtn.textContent = '📋 ' + S.viewImported + ' (' + stats.ids.length + ')';
+					viewImpBtn.style.display = 'inline-block';
 				}
 
 				var parts = [
