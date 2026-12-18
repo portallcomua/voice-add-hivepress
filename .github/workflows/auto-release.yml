@@ -7,6 +7,7 @@ on:
     paths:
       - "voice-add-hivepress.php"
       - "**/*.php"
+      - "assets/*.js"
       - ".github/workflows/auto-release.yml"
 
 permissions:
@@ -36,6 +37,7 @@ jobs:
           while IFS= read -r -d '' file; do
             php -l "$file"
           done < <(find . -type f -name '*.php' -not -path './.git/*' -print0)
+          if [[ -f assets/app.js ]]; then node --check assets/app.js; fi
 
       - name: Build and validate WordPress plugin ZIP
         shell: bash
