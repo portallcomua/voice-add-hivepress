@@ -1232,7 +1232,7 @@ function vahpp_apply_seo_and_custom_meta( $post_id, $data ) {
 		if ( 0 !== strpos( (string) $field, 'meta:' ) || '' === trim( (string) $value ) ) continue;
 		$key = sanitize_key( substr( (string) $field, 5 ) );
 		if ( '' === $key || preg_match( '/^(?:_wp_|_edit_|_thumbnail_id$|hp_|_hp_)/', $key ) ) continue;
-		update_post_meta( $post_id, $key, maybe_unserialize( $value ) );
+		update_post_meta( $post_id, $key, sanitize_textarea_field( (string) $value ) );
 	}
 	$image_id = (int) get_post_thumbnail_id( $post_id );
 	if ( $image_id ) {
