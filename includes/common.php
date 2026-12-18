@@ -748,7 +748,17 @@ function vahpp_csv_header_map( array $header ) {
 	$extra = vahpp_csv_extra_aliases();
 	$out   = array();
 	foreach ( $header as $i => $h ) {
+		$raw_header = trim( preg_replace( '/^\xEF\xBB\xBF/', '', (string) $h ) );
+		if ( preg_match( '/^meta:([A-Za-z0-9_\-]+)$/i', $raw_header, $custom_meta ) ) { $out[ $i ] = 'meta:' . sanitize_key( $custom_meta[1] ); continue; }
 		$n = vahpp_norm( preg_replace( '/^\xEF\xBB\xBF/', '', (string) $h ) );
+		$seo_aliases = array(
+			'seo title' => 'seo_title', 'seo_title' => 'seo_title', 'rank math title' => 'seo_title', 'yoast title' => 'seo_title',
+			'seo description' => 'seo_description', 'seo_description' => 'seo_description', 'meta description' => 'seo_description', 'rank math description' => 'seo_description', 'yoast description' => 'seo_description',
+			'focus keyword' => 'focus_keyword', 'focus_keyword' => 'focus_keyword', 'rank math focus keyword' => 'focus_keyword', 'yoast focus keyword' => 'focus_keyword',
+			'image alt' => 'image_alt', 'alt text' => 'image_alt', 'alt' => 'image_alt',
+			'image title' => 'image_title', 'image caption' => 'image_caption', 'image description' => 'image_description',
+		);
+		if ( isset( $seo_aliases[ $n ] ) ) { $out[ $i ] = $seo_aliases[ $n ]; continue; }
 		if ( isset( $extra[ $n ] ) ) {
 			$out[ $i ] = $extra[ $n ];
 		} elseif ( isset( $map[ $n ] ) ) {
