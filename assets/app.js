@@ -477,6 +477,8 @@
 
 	function autoMatchHeader(headerText) {
 		var targets = C.csvTargets || [];
+		var rawMeta = String(headerText || '').replace(/^\uFEFF/, '').trim().match(/^meta:([A-Za-z0-9_-]+)$/i);
+		if (rawMeta) { return 'meta:' + rawMeta[1].toLowerCase(); }
 		var n = normHeader(headerText);
 		if (!n) { return ''; }
 		var nStripped = stripAttrPrefix(n);
@@ -641,7 +643,14 @@
 				opt.textContent = t.label;
 				sel.appendChild(opt);
 			});
-			sel.value = csvState.mapping[idx] || '';
+			var selectedKey = csvState.mapping[idx] || '';
+			if ( /^meta:[A-Za-z0-9_-]+$/i.test( selectedKey ) && !targets.some( function ( t ) { return t.key === selectedKey; } ) ) {
+				var customMetaOpt = document.createElement( 'option' );
+				customMetaOpt.value = selectedKey;
+				customMetaOpt.textContent = 'Custom meta → ' + selectedKey.slice( 5 );
+				sel.appendChild( customMetaOpt );
+			}
+			sel.value = selectedKey;
 
 			var tdStatus = document.createElement('td');
 			function paintStatus() {
