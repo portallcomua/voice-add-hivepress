@@ -356,6 +356,18 @@ function vahpp_csv_target_defs() {
 	$sku_attr = vahpp_find_sku_attr();
 	$sku_key  = $sku_attr ? $sku_attr['key'] : '__sku';
 	$out      = array();
+	foreach ( array(
+		'seo_title' => vahpp_t( 'SEO Title', 'SEO Title' ),
+		'seo_description' => vahpp_t( 'SEO Description', 'SEO Description' ),
+		'focus_keyword' => vahpp_t( 'Focus Keyword', 'Focus Keyword' ),
+		'image_alt' => vahpp_t( 'ALT зображення', 'Image ALT' ),
+		'image_title' => vahpp_t( 'Назва зображення', 'Image title' ),
+		'image_caption' => vahpp_t( 'Підпис зображення', 'Image caption' ),
+		'image_description' => vahpp_t( 'Опис зображення', 'Image description' ),
+	) as $meta_key => $meta_label ) {
+		$out[] = array( 'key' => $meta_key, 'label' => $meta_label, 'aliases' => array( strtolower( $meta_key ), strtolower( str_replace( '_', ' ', $meta_key ) ) ) );
+	}
+	$out[] = array( 'key' => 'meta:custom_key', 'label' => vahpp_t( 'Довільне meta-поле (заголовок CSV: meta:meta_key)', 'Custom meta (CSV header: meta:meta_key)' ), 'aliases' => array( 'custom meta', 'custom meta field' ) );
 	$out[]    = array(
 		'key'     => '__id',
 		'label'   => vahpp_t( 'ID оголошення (для оновлення за ID)', 'Listing ID (for ID update)' ),
@@ -1200,6 +1212,39 @@ function vahpp_resolve_or_sideload_images( $pid, $urls, &$warnings = null, $img_
 }
 
 /* ---------------------------- СТВОРЕННЯ ТА ОНОВЛЕННЯ ОГОЛОШЕННЯ ---------------------------- */
+/**
+ * Apply SEO metadata and safe custom CSV meta mappings to a HivePress listing.
+ * CSV headers may use "meta:your_meta_key" for any non-reserved custom field.
+ */
+function vahpp_apply_seo_and_custom_meta( $post_id, $data ) {
+	$post_id = absint( $post_id );
+	if ( ! $post_id || ! is_array( $data ) ) return;
+	$seo = array(
+		'seo_title'       => array( 'rank_math_title', '_yoast_wpseo_title' ),
+		'seo_description' => array( 'rank_math_description', '_yoast_wpseo_metadesc' ),
+		'focus_keyword'   => array( 'rank_math_focus_keyword', '_yoast_wpseo_focuskw' ),
+	);
+	foreach ( $seo as $field => $keys ) {
+		if ( ! isset( $data[ $field ] ) || '' === trim( (string) $data[ $field ] ) ) continue;
+		foreach ( $keys as $key ) update_post_meta( $post_id, $key, sanitize_text_field( $data[ $field ] ) );
+	}
+	foreach ( $data as $field => $value ) {
+		if ( 0 !== strpos( (string) $field, 'meta:' ) || '' === trim( (string) $value ) ) continue;
+		$key = sanitize_key( substr( (string) $field, 5 ) );
+		if ( '' === $key || preg_match( '/^(?:_wp_|_edit_|_thumbnail_id$|hp_|_hp_)/', $key ) ) continue;
+		update_post_meta( $post_id, $key, maybe_unserialize( $value ) );
+	}
+	$image_id = (int) get_post_thumbnail_id( $post_id );
+	if ( $image_id ) {
+		$attachment_update = array( 'ID' => $image_id );
+		if ( ! empty( $data['image_title'] ) ) $attachment_update['post_title'] = sanitize_text_field( $data['image_title'] );
+		if ( ! empty( $data['image_caption'] ) ) $attachment_update['post_excerpt'] = sanitize_text_field( $data['image_caption'] );
+		if ( ! empty( $data['image_description'] ) ) $attachment_update['post_content'] = sanitize_textarea_field( $data['image_description'] );
+		if ( count( $attachment_update ) > 1 ) wp_update_post( $attachment_update );
+		if ( ! empty( $data['image_alt'] ) ) update_post_meta( $image_id, '_wp_attachment_image_alt', sanitize_text_field( $data['image_alt'] ) );
+	}
+}
+
 function vahpp_create_item( $p, $imgs = array(), $urls = array(), $img_opts = array() ) {
 	if ( ! post_type_exists( 'hp_listing' ) ) {
 		return new WP_Error( 'hp', vahpp_t( 'HivePress не активний', 'HivePress is not active' ) );
@@ -1249,6 +1294,7 @@ function vahpp_create_item( $p, $imgs = array(), $urls = array(), $img_opts = ar
 		$warn = array_merge( $warn, $img_warn );
 	}
 
+	vahpp_apply_seo_and_custom_meta( $pid, $d );
 	return array( 'id' => $pid, 'title' => get_the_title( $pid ), 'edit' => get_edit_post_link( $pid, 'raw' ), 'variations' => 0, 'warnings' => $warn );
 }
 
@@ -1318,5 +1364,6 @@ function vahpp_update_item( $pid, $p, $urls = array(), $img_opts = array() ) {
 		$warn = array_merge( $warn, $img_warn );
 	}
 
+	vahpp_apply_seo_and_custom_meta( $pid, $d );
 	return array( 'id' => $pid, 'title' => get_the_title( $pid ), 'edit' => get_edit_post_link( $pid, 'raw' ), 'updated' => true, 'warnings' => $warn );
 }
