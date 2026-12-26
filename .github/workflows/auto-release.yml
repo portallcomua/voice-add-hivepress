@@ -8,6 +8,7 @@ on:
       - "voice-add-hivepress.php"
       - "**/*.php"
       - "assets/*.js"
+      - "assets/*.css"
       - ".github/workflows/auto-release.yml"
 
 permissions:
