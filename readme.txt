@@ -3,7 +3,7 @@ Contributors: portallcomua
 Tags: hivepress, voice, listings, csv, microphone
 Requires at least: 5.8
 Requires PHP: 7.4
-Stable tag: 3.5.10
+Stable tag: 3.5.11
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -79,6 +79,10 @@ UAServer links:
 Plugin settings are stored in WordPress options. Listings, attributes and images are stored locally in your WordPress database and Media Library.
 
 == Changelog ==
+
+= 3.5.11 =
+* Replace sunsetted remove.bg API (API Sunset on Dec 1, 2026) with selectable background-removal providers: Poof.bg, Cutout Labs, Photoroom, Clipdrop, or Custom HTTPS remove.bg-compatible endpoint.
+* Send images via pure-PHP multipart/form-data over wp_safe_remote_post() with SSRF protection and clear migration/error notices.
 
 = 3.5.10 =
 * Redesign background selector into a clear vertical column on mobile (Original, Transparent, White) with visual swatches and active highlight.
