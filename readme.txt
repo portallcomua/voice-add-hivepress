@@ -3,7 +3,7 @@ Contributors: portallcomua
 Tags: hivepress, voice, listings, csv, microphone
 Requires at least: 5.8
 Requires PHP: 7.4
-Stable tag: 3.5.7
+Stable tag: 3.5.10
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -79,6 +79,14 @@ UAServer links:
 Plugin settings are stored in WordPress options. Listings, attributes and images are stored locally in your WordPress database and Media Library.
 
 == Changelog ==
+
+= 3.5.10 =
+* Redesign background selector into a clear vertical column on mobile (Original, Transparent, White) with visual swatches and active highlight.
+* Add live photo preview stage with checkerboard transparency grid and immediate background removal before publishing.
+* Cache transparent PNG per photo and composite White background locally on Canvas (saves API credits and makes mode switching instant).
+* Harden remove_bg AJAX handler (PRO license check, bg allowlist, base64/image validation, PNG header check).
+* Forward img_folder and no_thumbs options in vahpp_import_mapped_rows() / vahp_import_batch and align default no_thumbs behavior in app.js.
+* Harden JS image/AJAX/microphone error handling, add #va_created counter parity, and trigger auto-release on CSS changes.
 
 = 3.5.7 =
 * Fixed footer config lookup to support both -pro and base project slugs and clear stale footer caches on upgrade.

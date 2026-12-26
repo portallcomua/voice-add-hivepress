@@ -448,6 +448,15 @@ add_action( 'admin_enqueue_scripts', function ( $hook ) {
 		'limit'         => vahpp_t( 'Безкоштовний ліміт вичерпано. Придбайте розширену версію.', 'Free limit reached.' ),
 		'bgWork'        => vahpp_t( 'Прибираю фон', 'Removing background' ),
 		'bgFail'        => vahpp_t( 'Не вдалося прибрати фон — збережено оригінал', 'Background removal failed — original saved' ),
+		'bgOrig'        => vahpp_t( 'Оригінал', 'Original' ),
+		'bgTrans'       => vahpp_t( 'Прозорий', 'Transparent' ),
+		'bgWhite'       => vahpp_t( 'Білий', 'White' ),
+		'bgDone'        => vahpp_t( 'Фон оброблено', 'Background updated' ),
+		'bgReady'       => vahpp_t( 'Превʼю', 'Preview' ),
+		'bgErrShort'    => vahpp_t( 'Не вдалося обробити фон (залишено оригінал)', 'Background removal failed (kept original)' ),
+		'imgLoadErr'    => vahpp_t( 'Не вдалося прочитати фото (спробуйте JPG, PNG або WebP).', 'Could not read image (try JPG, PNG or WebP).' ),
+		'previewAlt'    => vahpp_t( 'Превʼю фото', 'Photo preview' ),
+		'removeBtn'     => vahpp_t( 'Видалити фото', 'Remove photo' ),
 		'importing'     => vahpp_t( 'Імпортую…', 'Importing…' ),
 		'exporting'     => vahpp_t( 'Експортую…', 'Exporting…' ),
 		'importDone'    => vahpp_t( 'Імпорт завершено', 'Import finished' ),
@@ -528,15 +537,36 @@ function vahpp_page_main() {
 		<?php vahpp_render_pro_card( $pro ); ?>
 
 		<video id="va_cam" autoplay playsinline muted></video>
+		<div id="va_preview_wrap" class="va-preview" style="display:none">
+			<div id="va_preview_stage" class="va-preview-stage">
+				<img id="va_preview_img" src="" alt="<?php echo esc_attr( vahpp_t( 'Превʼю фото', 'Photo preview' ) ); ?>">
+			</div>
+			<div id="va_preview_status" class="va-preview-status"></div>
+		</div>
 		<div id="va_gal" class="va-gal"></div>
 
 		<?php if ( $has_pro ) : ?>
 		<div id="va_bg_wrap" class="va-bg" style="display:none">
-			<strong><?php echo esc_html( vahpp_t( 'Фон:', 'Background:' ) ); ?></strong>
+			<div class="va-bg-title"><?php echo esc_html( vahpp_t( 'Фон:', 'Background:' ) ); ?></div>
 			<?php if ( $has_rbg ) : ?>
-				<label><input type="radio" name="va_bg" value="original" checked> <?php echo esc_html( vahpp_t( 'Оригінал', 'Original' ) ); ?></label>
-				<label><input type="radio" name="va_bg" value="transparent"> <?php echo esc_html( vahpp_t( 'Прозорий', 'Transparent' ) ); ?></label>
-				<label><input type="radio" name="va_bg" value="ffffff"> <?php echo esc_html( vahpp_t( 'Білий', 'White' ) ); ?></label>
+				<div class="va-bg-list" role="radiogroup" aria-label="<?php echo esc_attr( vahpp_t( 'Фон', 'Background' ) ); ?>">
+					<label class="va-bg-opt is-active">
+						<input type="radio" name="va_bg" value="original" checked>
+						<span class="va-bg-swatch va-bg-swatch--orig" aria-hidden="true"></span>
+						<span class="va-bg-text"><?php echo esc_html( vahpp_t( 'Оригінал', 'Original' ) ); ?></span>
+					</label>
+					<label class="va-bg-opt">
+						<input type="radio" name="va_bg" value="transparent">
+						<span class="va-bg-swatch va-bg-swatch--trans" aria-hidden="true"></span>
+						<span class="va-bg-text"><?php echo esc_html( vahpp_t( 'Прозорий', 'Transparent' ) ); ?></span>
+					</label>
+					<label class="va-bg-opt">
+						<input type="radio" name="va_bg" value="ffffff">
+						<span class="va-bg-swatch va-bg-swatch--white" aria-hidden="true"></span>
+						<span class="va-bg-text"><?php echo esc_html( vahpp_t( 'Білий', 'White' ) ); ?></span>
+					</label>
+				</div>
+				<div id="va_bg_note" class="va-bg-note" aria-live="polite"></div>
 			<?php else : ?>
 				<span class="va-muted"><?php echo esc_html( vahpp_t( 'вкажіть ключ прибирання фону в налаштуваннях', 'set the background removal key in settings' ) ); ?></span>
 			<?php endif; ?>
@@ -773,6 +803,10 @@ function vahpp_import_mapped_rows( array $rows_in, $opts = array() ) {
 	$mode           = isset( $opts['mode'] ) && in_array( $opts['mode'], array( 'create', 'id', 'sku' ), true ) ? $opts['mode'] : 'create';
 	$create_missing = isset( $opts['create_missing'] ) ? (bool) $opts['create_missing'] : true;
 	$row_offset     = isset( $opts['row_offset'] ) ? absint( $opts['row_offset'] ) : 0;
+	$img_opts       = array(
+		'folder'    => isset( $opts['img_folder'] ) && function_exists( 'vahpp_sanitize_upload_folder' ) ? vahpp_sanitize_upload_folder( $opts['img_folder'] ) : '',
+		'no_thumbs' => ! empty( $opts['no_thumbs'] ),
+	);
 
 	if ( function_exists( 'wp_raise_memory_limit' ) ) {
 		@wp_raise_memory_limit( 'admin' );
@@ -839,7 +873,7 @@ function vahpp_import_mapped_rows( array $rows_in, $opts = array() ) {
 			}
 
 			if ( $target_id > 0 && function_exists( 'vahpp_update_item' ) ) {
-				$res = vahpp_update_item( $target_id, array( 'data' => $data, 'rep' => array(), 'custom' => array() ), $urls );
+				$res = vahpp_update_item( $target_id, array( 'data' => $data, 'rep' => array(), 'custom' => array() ), $urls, $img_opts );
 				if ( is_wp_error( $res ) ) {
 					$failed++;
 					if ( count( $errors ) < 20 ) {
@@ -873,7 +907,7 @@ function vahpp_import_mapped_rows( array $rows_in, $opts = array() ) {
 				$stopped = true;
 				break;
 			}
-			$res = vahpp_create_item( array( 'data' => $data, 'rep' => array(), 'custom' => array() ), array(), $urls );
+			$res = vahpp_create_item( array( 'data' => $data, 'rep' => array(), 'custom' => array() ), array(), $urls, $img_opts );
 			if ( is_wp_error( $res ) ) {
 				$failed++;
 				if ( count( $errors ) < 20 ) {
@@ -978,11 +1012,15 @@ add_action( 'wp_ajax_vahp_import_batch', function () {
 	$create_missing = ! isset( $_POST['create_missing'] ) || '0' !== (string) wp_unslash( $_POST['create_missing'] );
 	$row_offset     = isset( $_POST['row_offset'] ) ? absint( $_POST['row_offset'] ) : 0;
 	$token          = isset( $_POST['import_token'] ) ? preg_replace( '/[^a-zA-Z0-9_-]/', '', (string) wp_unslash( $_POST['import_token'] ) ) : '';
+	$img_folder     = isset( $_POST['img_folder'] ) ? sanitize_text_field( wp_unslash( $_POST['img_folder'] ) ) : '';
+	$no_thumbs      = isset( $_POST['no_thumbs'] ) && '0' !== (string) wp_unslash( $_POST['no_thumbs'] );
 
 	$res = vahpp_import_mapped_rows( $rows, array(
 		'mode'           => $mode,
 		'create_missing' => $create_missing,
 		'row_offset'     => $row_offset,
+		'img_folder'     => $img_folder,
+		'no_thumbs'      => $no_thumbs,
 	) );
 	if ( is_wp_error( $res ) ) {
 		wp_send_json_error( $res->get_error_message() );

@@ -267,7 +267,7 @@
 			if (listening) { setTimeout(function () { try { rec.start(); } catch (x) { /* вже запущено */ } }, 150); }
 		};
 		rec.onerror = function (e) {
-			if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+			if (e.error === 'not-allowed' || e.error === 'service-not-allowed' || e.error === 'audio-capture') {
 				listening = false; micUI(false); say(msg, '⚠️ ' + esc(S.noSpeech), 'is-err');
 			}
 		};
@@ -297,9 +297,14 @@
 		}
 	}
 
-	/* ---------- Фото ---------- */
-	var cam = $('va_cam'), gal = $('va_gal'), bgWrap = $('va_bg_wrap'), camStream = null, camStarting = false;
+	/* ---------- Фото, живий вибір і превʼю фону ---------- */
+	var cam = $('va_cam'), gal = $('va_gal'), bgWrap = $('va_bg_wrap'), bgNote = $('va_bg_note');
+	var previewWrap = $('va_preview_wrap'), previewStage = $('va_preview_stage');
+	var previewImg = $('va_preview_img'), previewStatus = $('va_preview_status');
+	var bgRadios = document.querySelectorAll('input[name="va_bg"]');
+	var camStream = null, camStarting = false, selectedPhoto = null, bgQueueRun = 0;
 	cam.style.display = 'none';
+
 	function stopCamera() {
 		if (camStream) {
 			camStream.getTracks().forEach(function (t) { try { t.stop(); } catch (e) {} });
@@ -309,6 +314,88 @@
 		cam.style.display = 'none';
 	}
 	window.addEventListener('beforeunload', stopCamera);
+	document.addEventListener('visibilitychange', function () {
+		if (document.hidden && camStream) { stopCamera(); }
+	});
+
+	function getBg() {
+		for (var i = 0; i < bgRadios.length; i++) { if (bgRadios[i].checked) { return bgRadios[i].value; } }
+		return 'original';
+	}
+	function bgLabel(mode) {
+		if (mode === 'transparent') { return S.bgTrans || 'Прозорий'; }
+		if (mode === 'ffffff') { return S.bgWhite || 'Білий'; }
+		return S.bgOrig || 'Оригінал';
+	}
+	function syncBgUI() {
+		var active = getBg();
+		for (var i = 0; i < bgRadios.length; i++) {
+			var opt = bgRadios[i].closest ? bgRadios[i].closest('.va-bg-opt') : bgRadios[i].parentNode;
+			if (opt && opt.classList) { opt.classList.toggle('is-active', bgRadios[i].value === active); }
+		}
+	}
+	function setBgNote(text, cls) {
+		if (!bgNote) { return; }
+		bgNote.className = 'va-bg-note' + (cls ? ' ' + cls : '');
+		bgNote.textContent = text || '';
+	}
+	function updatePhotoChrome(p) {
+		if (!p || !p.el) { return; }
+		var bg = p.processed || 'original';
+		p.imgEl.src = p.data;
+		p.el.classList.toggle('is-selected', p === selectedPhoto);
+		p.el.classList.toggle('is-transparent', bg === 'transparent');
+		p.el.classList.toggle('is-white', bg === 'ffffff');
+		p.el.classList.toggle('is-loading', !!p.pendingBg);
+		if (p.badgeEl) {
+			if (p.pendingBg) {
+				p.badgeEl.style.display = 'block';
+				p.badgeEl.className = 'va-thumb-badge';
+				p.badgeEl.textContent = '…';
+			} else if (p.error) {
+				p.badgeEl.style.display = 'block';
+				p.badgeEl.className = 'va-thumb-badge is-err';
+				p.badgeEl.textContent = '!';
+			} else {
+				p.badgeEl.style.display = 'none';
+			}
+		}
+	}
+	function renderPreview() {
+		if (!previewWrap || !previewStage || !previewImg || !previewStatus) { return; }
+		if (!photos.length) {
+			selectedPhoto = null;
+			previewWrap.style.display = 'none';
+			previewImg.removeAttribute('src');
+			if (bgWrap) { bgWrap.style.display = 'none'; }
+			setBgNote('', '');
+			return;
+		}
+		if (!selectedPhoto || photos.indexOf(selectedPhoto) === -1) {
+			selectedPhoto = photos[photos.length - 1];
+		}
+		if (bgWrap) { bgWrap.style.display = ''; }
+		previewWrap.style.display = 'block';
+		previewImg.src = selectedPhoto.data;
+		previewImg.alt = S.previewAlt || 'Превʼю фото';
+		var shownMode = selectedPhoto.processed || 'original';
+		var wantMode = getBg();
+		previewStage.classList.toggle('is-transparent', shownMode === 'transparent');
+		previewStage.classList.toggle('is-white', shownMode === 'ffffff');
+		previewStage.classList.toggle('is-loading', !!selectedPhoto.pendingBg);
+		var idx = photos.indexOf(selectedPhoto) + 1;
+		if (selectedPhoto.pendingBg) {
+			previewStatus.className = 'va-preview-status';
+			previewStatus.textContent = '⏳ ' + S.bgWork + ' (' + idx + '/' + photos.length + ')…';
+		} else if (selectedPhoto.error && wantMode !== 'original') {
+			previewStatus.className = 'va-preview-status is-err';
+			previewStatus.textContent = '⚠️ ' + (S.bgErrShort || S.bgFail) + ': ' + selectedPhoto.error;
+		} else {
+			previewStatus.className = 'va-preview-status' + (shownMode !== 'original' ? ' is-ok' : '');
+			previewStatus.textContent = (shownMode !== 'original' ? '✅ ' : '🖼️ ') + (S.bgReady || 'Превʼю') + ': ' + bgLabel(shownMode) + (photos.length > 1 ? ' · ' + idx + '/' + photos.length : '');
+		}
+		photos.forEach(updatePhotoChrome);
+	}
 
 	function shrink(source, w, h, cb) {
 		var max = 1600, k = Math.min(1, max / Math.max(w, h));
@@ -318,19 +405,236 @@
 		cb(c.toDataURL('image/jpeg', 0.85));
 	}
 
-	function addPhoto(data) {
-		var p = { data: data, processed: 'original' };
-		var img = document.createElement('img');
-		img.src = data; img.title = S.remove; img.className = 'va-thumb';
-		img.addEventListener('click', function () {
-			photos.splice(photos.indexOf(p), 1); img.remove();
-			if (!photos.length && bgWrap) { bgWrap.style.display = 'none'; }
+	/* Накладення білого фону локально на готовий прозорий PNG — миттєво і без зайвого виклику API */
+	function compositeWhite(transparentDataUrl) {
+		return new Promise(function (resolve, reject) {
+			var im = new Image();
+			im.onload = function () {
+				var c = document.createElement('canvas');
+				c.width = im.naturalWidth || im.width;
+				c.height = im.naturalHeight || im.height;
+				var ctx = c.getContext('2d');
+				ctx.fillStyle = '#ffffff';
+				ctx.fillRect(0, 0, c.width, c.height);
+				ctx.drawImage(im, 0, 0);
+				resolve(c.toDataURL('image/png'));
+			};
+			im.onerror = function () { reject(new Error('Canvas composite failed')); };
+			im.src = transparentDataUrl;
 		});
-		p.el = img;
-		photos.push(p);
-		gal.appendChild(img);
-		if (bgWrap) { bgWrap.style.display = 'block'; }
 	}
+
+	function post(fd) {
+		return fetch(C.ajax, { method: 'POST', credentials: 'same-origin', body: fd }).then(function (r) {
+			return r.text().then(function (txt) {
+				var json = null;
+				try { json = txt ? JSON.parse(txt) : null; } catch (e) { json = null; }
+				if (!r.ok) {
+					var msgErr = (json && json.data) ? String(json.data) : ('HTTP ' + r.status);
+					return { success: false, data: msgErr };
+				}
+				if (!json) { return { success: false, data: S.netErr }; }
+				return json;
+			});
+		});
+	}
+	function say(el, html, cls) { el.className = 'va-msg ' + (cls || ''); el.innerHTML = html; }
+	function esc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
+
+	async function ensurePhotoBg(p, targetMode) {
+		if (!p) { return false; }
+		if (targetMode === 'original' || !C.hasRbg) {
+			p.data = p.original;
+			p.processed = 'original';
+			p.error = '';
+			updatePhotoChrome(p);
+			return true;
+		}
+		if (targetMode === 'transparent' && p.transparent) {
+			p.data = p.transparent;
+			p.processed = 'transparent';
+			p.error = '';
+			updatePhotoChrome(p);
+			return true;
+		}
+		if (targetMode === 'ffffff' && p.white) {
+			p.data = p.white;
+			p.processed = 'ffffff';
+			p.error = '';
+			updatePhotoChrome(p);
+			return true;
+		}
+		if (p.pendingBg) {
+			await p.pendingBg;
+			if (p.transparent) {
+				return ensurePhotoBg(p, getBg());
+			}
+			return false;
+		}
+		var fd0 = new FormData();
+		fd0.append('action', C.actions.bg);
+		fd0.append('nonce', C.nonce);
+		fd0.append('image', p.original);
+		fd0.append('bg', 'transparent');
+		p.error = '';
+		p.pendingBg = (async function () {
+			try {
+				var r0 = await post(fd0);
+				if (r0 && r0.success && r0.data && r0.data.image) {
+					p.transparent = r0.data.image;
+					try {
+						p.white = await compositeWhite(p.transparent);
+					} catch (cwErr) {
+						p.white = null;
+					}
+					p.error = '';
+				} else {
+					p.error = (r0 && r0.data) ? String(r0.data) : 'API error';
+				}
+			} catch (e0) {
+				p.error = S.netErr;
+			} finally {
+				p.pendingBg = null;
+			}
+		})();
+		renderPreview();
+		await p.pendingBg;
+
+		var curMode = getBg();
+		if (curMode === 'original') {
+			p.data = p.original;
+			p.processed = 'original';
+			renderPreview();
+			return true;
+		}
+		if (p.transparent) {
+			if (curMode === 'ffffff') {
+				if (!p.white) {
+					try { p.white = await compositeWhite(p.transparent); } catch (e1) { p.white = null; }
+				}
+				if (p.white) {
+					p.data = p.white;
+					p.processed = 'ffffff';
+					renderPreview();
+					return true;
+				}
+			}
+			p.data = p.transparent;
+			p.processed = 'transparent';
+			renderPreview();
+			return curMode === 'transparent';
+		}
+		p.data = p.original;
+		p.processed = 'original';
+		renderPreview();
+		return false;
+	}
+
+	async function applyBgToAll(targetMode) {
+		syncBgUI();
+		if (!photos.length) {
+			setBgNote('', '');
+			return true;
+		}
+		var runId = ++bgQueueRun;
+		if (targetMode === 'original' || !C.hasRbg) {
+			photos.forEach(function (p) {
+				p.data = p.original;
+				p.processed = 'original';
+				p.error = '';
+			});
+			renderPreview();
+			setBgNote('', '');
+			return true;
+		}
+		var failed = 0;
+		for (var i = 0; i < photos.length; i++) {
+			if (runId !== bgQueueRun) { return false; }
+			var p = photos[i];
+			var cached = (targetMode === 'transparent' && p.transparent) || (targetMode === 'ffffff' && p.white);
+			if (!cached) {
+				setBgNote('⏳ ' + S.bgWork + ' ' + (i + 1) + '/' + photos.length + '…', '');
+			}
+			var ok = await ensurePhotoBg(p, targetMode);
+			if (!ok) { failed++; }
+		}
+		if (runId !== bgQueueRun) { return false; }
+		if (failed > 0) {
+			setBgNote('⚠️ ' + (S.bgErrShort || S.bgFail), 'is-err');
+		} else {
+			setBgNote('✅ ' + (S.bgDone || 'Фон оброблено') + ': ' + bgLabel(targetMode), 'is-ok');
+		}
+		renderPreview();
+		return failed === 0;
+	}
+
+	function clearAllPhotos() {
+		bgQueueRun++;
+		photos = [];
+		selectedPhoto = null;
+		gal.innerHTML = '';
+		renderPreview();
+	}
+
+	function addPhoto(data) {
+		var p = { original: data, transparent: null, white: null, data: data, processed: 'original', pendingBg: null, error: '' };
+		var wrap = document.createElement('div');
+		wrap.className = 'va-thumb-item';
+		var img = document.createElement('img');
+		img.src = data;
+		img.alt = S.previewAlt || 'Превʼю фото';
+		img.className = 'va-thumb';
+		img.addEventListener('click', function () {
+			selectedPhoto = p;
+			renderPreview();
+		});
+		var del = document.createElement('button');
+		del.type = 'button';
+		del.className = 'va-thumb-del';
+		del.textContent = '×';
+		del.title = S.removeBtn || S.remove;
+		del.setAttribute('aria-label', S.removeBtn || S.remove);
+		del.addEventListener('click', function (ev) {
+			ev.stopPropagation();
+			var idx = photos.indexOf(p);
+			if (idx !== -1) { photos.splice(idx, 1); }
+			wrap.remove();
+			if (selectedPhoto === p) { selectedPhoto = photos.length ? photos[photos.length - 1] : null; }
+			renderPreview();
+		});
+		var badge = document.createElement('span');
+		badge.className = 'va-thumb-badge';
+		badge.style.display = 'none';
+		wrap.appendChild(img);
+		wrap.appendChild(del);
+		wrap.appendChild(badge);
+		p.el = wrap;
+		p.imgEl = img;
+		p.badgeEl = badge;
+		photos.push(p);
+		selectedPhoto = p;
+		gal.appendChild(wrap);
+		renderPreview();
+		var mode = getBg();
+		if (C.hasRbg && mode !== 'original') {
+			setBgNote('⏳ ' + S.bgWork + '…', '');
+			ensurePhotoBg(p, mode).then(function (ok) {
+				if (photos.indexOf(p) === -1) { return; }
+				if (ok) {
+					setBgNote('✅ ' + (S.bgDone || 'Фон оброблено') + ': ' + bgLabel(getBg()), 'is-ok');
+				} else {
+					setBgNote('⚠️ ' + (S.bgErrShort || S.bgFail), 'is-err');
+				}
+			});
+		}
+	}
+
+	for (var br = 0; br < bgRadios.length; br++) {
+		bgRadios[br].addEventListener('change', function () {
+			applyBgToAll(getBg());
+		});
+	}
+	syncBgUI();
 
 	$('va_photo').addEventListener('click', function () {
 		if (cam.videoWidth && camStream) {
@@ -361,26 +665,17 @@
 		Array.prototype.forEach.call(this.files, function (f) {
 			var url = URL.createObjectURL(f), im = new Image();
 			im.onload = function () { shrink(im, im.naturalWidth, im.naturalHeight, addPhoto); URL.revokeObjectURL(url); };
+			im.onerror = function () {
+				URL.revokeObjectURL(url);
+				say(msg, '⚠️ ' + esc(S.imgLoadErr || 'Could not load image'), 'is-err');
+			};
 			im.src = url;
 		});
 		this.value = '';
 	});
 	$('va_clr').addEventListener('click', function () {
-		photos = []; gal.innerHTML = '';
-		if (bgWrap) { bgWrap.style.display = 'none'; }
+		clearAllPhotos();
 	});
-
-	function getBg() {
-		var r = document.querySelectorAll('input[name="va_bg"]');
-		for (var i = 0; i < r.length; i++) { if (r[i].checked) { return r[i].value; } }
-		return 'original';
-	}
-
-	function post(fd) {
-		return fetch(C.ajax, { method: 'POST', credentials: 'same-origin', body: fd }).then(function (r) { return r.json(); });
-	}
-	function say(el, html, cls) { el.className = 'va-msg ' + (cls || ''); el.innerHTML = html; }
-	function esc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
 
 	/* ---------- Збереження ---------- */
 	var btnSave = $('va_save');
@@ -393,17 +688,15 @@
 			var bg = getBg();
 			if (C.hasRbg && bg !== 'original') {
 				for (var i = 0; i < photos.length; i++) {
-					if (photos[i].processed === bg) { continue; }
-					say(msg, '⏳ ' + S.bgWork + ' ' + (i + 1) + '/' + photos.length + '…');
-					var fd0 = new FormData();
-					fd0.append('action', C.actions.bg); fd0.append('nonce', C.nonce);
-					fd0.append('image', photos[i].data); fd0.append('bg', bg);
-					try {
-						var r0 = await post(fd0);
-						if (r0.success && r0.data && r0.data.image) {
-							photos[i].data = r0.data.image; photos[i].processed = bg; photos[i].el.src = r0.data.image;
-						} else { warnBg = true; }
-					} catch (e0) { warnBg = true; }
+					if (photos[i].pendingBg) {
+						say(msg, '⏳ ' + S.bgWork + ' ' + (i + 1) + '/' + photos.length + '…');
+						await photos[i].pendingBg;
+					}
+					if (photos[i].processed !== bg) {
+						say(msg, '⏳ ' + S.bgWork + ' ' + (i + 1) + '/' + photos.length + '…');
+						var okBg = await ensurePhotoBg(photos[i], bg);
+						if (!okBg) { warnBg = true; }
+					}
 				}
 			}
 			var fd = new FormData();
@@ -417,9 +710,16 @@
 				if (warnBg) { html += '<br>⚠️ ' + S.bgFail; }
 				(d.warnings || []).forEach(function (w) { html += '<br>⚠️ ' + esc(w); });
 				say(msg, html, 'is-ok');
-				photos = []; gal.innerHTML = ''; if (bgWrap) { bgWrap.style.display = 'none'; }
+				clearAllPhotos();
 				ta.value = C.tpl; activeLine = -1; activeDef = null; box.hidden = true;
-				if (typeof d.left === 'number' && d.left >= 0 && $('va_left')) { $('va_left').textContent = d.left; }
+				if (typeof d.left === 'number' && d.left >= 0) {
+					if ($('va_left')) { $('va_left').textContent = d.left; }
+					var createdCounter = $('va_created');
+					if (createdCounter) {
+						var totalLimit = parseInt(createdCounter.getAttribute('data-limit') || '25', 10);
+						createdCounter.textContent = Math.max(0, totalLimit - d.left);
+					}
+				}
 			} else {
 				say(msg, '❌ ' + esc(String(res.data || 'Error')), 'is-err');
 			}
@@ -801,7 +1101,7 @@
 				imgFolder = imgFolderEl.value === '__custom__' ? (imgCustomEl ? imgCustomEl.value.trim() : '') : imgFolderEl.value;
 			}
 			var noThumbsEl = $('va_csv_no_thumbs');
-			var noThumbs = noThumbsEl && !noThumbsEl.checked ? '0' : '1';
+			var noThumbs = noThumbsEl ? (noThumbsEl.checked ? '1' : '0') : '0';
 			var importToken = Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 8);
 
 			importAbort = false;
